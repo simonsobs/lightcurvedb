@@ -3,13 +3,13 @@
 import json
 from asyncio import to_thread
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pandas as pd
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
 from lightcurvedb.models import Source
 from lightcurvedb.models.exceptions import (
@@ -24,6 +24,7 @@ from lightcurvedb.models.source_catalog import (
     EphemerisRecord,
     SolarSystemObject,
 )
+from lightcurvedb.storage.parquet.observations import has_observations
 from lightcurvedb.storage.parquet.table import (
     catalog_paths,
     delete_rows,
@@ -43,6 +44,20 @@ from lightcurvedb.storage.source_queries import (
 )
 
 
+class StoredSource(Source):
+    """Columns shared by catalog identities and candidate reviews in sources.parquet."""
+
+    is_unassigned: bool = False
+    status: str | None = None
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    version: int | None = None
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
+    review_metadata: str | None = None
+    candidate_extra: str | None = None
+
+
 def source_row(source: Source) -> dict[str, Any]:
     """
     Validate the source and encode its explicitly supplied metadata as JSON.
@@ -59,7 +74,7 @@ def source_row(source: Source) -> dict[str, Any]:
                 value.model_dump(mode="json", exclude_unset=True), allow_nan=False
             )
 
-    return row
+    return row | {"is_unassigned": False}
 
 
 def sources_from_frame(frame: pd.DataFrame) -> list[Source]:
@@ -98,8 +113,17 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
     async def setup(self) -> None:
         """Create missing source catalog files with the column types of their models."""
         for name, (model, keys) in SOURCE_TABLES.items():
-            index = keys[0] if model is Source else None
-            await setup_table(self.paths[name], model, index=index)
+            if model is Source:
+                await setup_table(self.path, StoredSource, index=keys[0])
+            else:
+                await setup_table(self.paths[name], model)
+
+    async def catalog_frame(self, filters: pc.Expression | None = None) -> pd.DataFrame:
+        """Read sources visible in the catalog."""
+        selected = ~pc.field("is_unassigned")
+        if filters is not None:
+            selected &= filters
+        return await read_frame(self.path, filters=selected)
 
     async def read_source_rows(
         self, statement: str, parameters: Sequence[object]
@@ -127,9 +151,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
 
     async def get(self, source_id: UUID) -> Source:
         """Retrieve a source by native ID or raise SourceNotFoundException."""
-        frame = await read_frame(
-            self.path, filters=pc.field("source_id") == str(source_id)
-        )
+        frame = await self.catalog_frame(pc.field("source_id") == str(source_id))
         if frame.empty:
             raise SourceNotFoundException(f"Source {source_id} not found")
 
@@ -139,7 +161,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         """Retrieve a source by native ID or SOCat alias, preferring a native ID."""
         key = str(socat_id)
         matches = (pc.field("source_id") == key) | (pc.field("socat_id") == key)
-        frame = await read_frame(self.path, filters=matches)
+        frame = await self.catalog_frame(matches)
         if frame.empty:
             raise SourceNotFoundException(f"Source with SOCat ID {key} not found")
         if key in frame.index:
@@ -149,18 +171,19 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
 
     async def get_all(self) -> list[Source]:
         """Retrieve all source identities in native ID order."""
-        frame = await read_frame(self.path)
+        frame = await self.catalog_frame()
         return sources_from_frame(frame.sort_index())
 
     async def update(self, source: Source) -> None:
         """Replace an existing source by native ID, retaining unique SOCat aliases."""
         row = source_row(source)
-        try:
-            await save_rows(self.path, [row], replace=True, unique=("socat_id",))
-        except KeyError as error:
-            raise SourceNotFoundException(
-                f"Source {source.source_id} not found"
-            ) from error
+        frame = await self.catalog_frame(pc.field("source_id") == row["source_id"])
+        if frame.empty:
+            raise SourceNotFoundException(f"Source {source.source_id} not found")
+        stored = frame.to_dict("records")[0]
+        if stored["status"] is not None and (source.ra is None or source.dec is None):
+            raise CatalogConflict("A candidate review requires a source position")
+        await save_rows(self.path, [stored | row], replace=True, unique=("socat_id",))
 
     async def delete(self, source_id: UUID) -> None:
         """
@@ -171,22 +194,24 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         SourceNotFoundException
             If the source is missing.
         CatalogConflict
-            If stored flux measurements or cutouts still refer to the source.
+            If dropping the source row would orphan flux measurements or cutouts.
         """
         frame = await read_frame(self.path)
-        try:
-            frame = frame.drop(str(source_id))
-        except KeyError as error:
-            raise SourceNotFoundException(f"Source {source_id} not found") from error
+        key = str(source_id)
+        if key not in frame.index or frame.at[key, "is_unassigned"]:
+            raise SourceNotFoundException(f"Source {source_id} not found")
 
-        for observations in ("fluxes", "cutouts"):
-            path = self.path.parent / observations / f"{source_id}.parquet"
-            try:
-                metadata = await to_thread(pq.read_metadata, path)
-            except FileNotFoundError:
-                continue
-            if metadata.num_rows:
-                raise CatalogConflict(f"{observations} still reference {source_id}")
+        if pd.notna(frame.at[key, "status"]):
+            frame.at[key, "is_unassigned"] = True
+            catalog_fields = ["name", "socat_id", "flux_mjy", "extra", "properties"]
+            frame.loc[key, catalog_fields] = None
+            frame.loc[key, ["monitored", "pointing", "variable"]] = False
+        else:
+            for observations in ("fluxes", "cutouts"):
+                path = self.path.parent / observations / f"{source_id}.parquet"
+                if await has_observations(path):
+                    raise CatalogConflict(f"{observations} still reference {source_id}")
+            frame = frame.drop(key)
 
         await to_thread(frame.to_parquet, self.path)
 
@@ -211,9 +236,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         else:
             in_ra = (ra >= ra_min) | (ra <= ra_max)
 
-        frame = await read_frame(
-            self.path, filters=in_ra & (dec >= dec_min) & (dec <= dec_max)
-        )
+        frame = await self.catalog_frame(in_ra & (dec >= dec_min) & (dec <= dec_max))
         return sources_from_frame(frame.sort_index())
 
     async def update_fixed(self, source_id: UUID, changes: dict[str, Any]) -> Source:
@@ -227,7 +250,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         return source
 
     async def delete_fixed(self, source_id: UUID, missing_ok: bool = False) -> None:
-        """Delete an unreferenced fixed source, ignoring a missing ID if missing_ok."""
+        """Remove a fixed source from the catalog, ignoring a missing ID if missing_ok."""
         if await self.fixed_sources(source_id=source_id):
             await self.delete(source_id)
         elif not missing_ok:
@@ -277,7 +300,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         await delete_rows(self.ephemeris_path, sso_id=key)
 
         matches = (pc.field("source_id") == key) | (pc.field("socat_id") == key)
-        linked = await read_frame(self.path, columns=["socat_id"], filters=matches)
+        linked = await self.catalog_frame(matches & pc.field("status").is_null())
         if not linked.empty:
             sources = await read_frame(self.path)
             sources.loc[linked.index, ["ra", "dec"]] = None

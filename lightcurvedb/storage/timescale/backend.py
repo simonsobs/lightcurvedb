@@ -12,6 +12,9 @@ from lightcurvedb.config import Settings
 from lightcurvedb.storage.postgres.instrument import PostgresInstrumentStorage
 from lightcurvedb.storage.postgres.maps import PostgresMapStorage
 from lightcurvedb.storage.postgres.source import PostgresSourceStorage
+from lightcurvedb.storage.postgres.unassigned_flux import (
+    PostgresUnassignedFluxMeasurementStorage,
+)
 from lightcurvedb.storage.postgres.unassigned_source import (
     PostgresUnassignedSourceStorage,
 )
@@ -20,9 +23,6 @@ from lightcurvedb.storage.timescale.analysis import TimescaleAnalysisProvider
 from lightcurvedb.storage.timescale.cutout import TimescaleCutoutStorage
 from lightcurvedb.storage.timescale.flux import TimescaleFluxMeasurementStorage
 from lightcurvedb.storage.timescale.lightcurves import TimescaleLightcurveProvider
-from lightcurvedb.storage.timescale.unassigned_flux import (
-    TimescaleUnassignedFluxMeasurementStorage,
-)
 
 
 async def generate_timescale_backend(
@@ -33,9 +33,7 @@ async def generate_timescale_backend(
 
     fluxes = TimescaleFluxMeasurementStorage(pool, tracer=tracer, meter=meter)
     sources = PostgresSourceStorage(pool, tracer=tracer, meter=meter)
-    unassigned_fluxes = TimescaleUnassignedFluxMeasurementStorage(
-        pool, tracer=tracer, meter=meter
-    )
+    unassigned_fluxes = PostgresUnassignedFluxMeasurementStorage(fluxes)
     lightcurves = TimescaleLightcurveProvider(
         flux_storage=fluxes, tracer=tracer, meter=meter
     )
@@ -56,7 +54,6 @@ async def generate_timescale_backend(
         analysis=analysis,
         unassigned_sources=PostgresUnassignedSourceStorage(
             pool,
-            sources=sources,
             tracer=tracer,
             meter=meter,
         ),

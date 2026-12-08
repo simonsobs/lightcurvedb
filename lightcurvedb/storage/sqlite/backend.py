@@ -32,6 +32,7 @@ async def sqlite_backend(
         connection.execute("PRAGMA foreign_keys = ON")
         sources = SQLiteSourceStorage(connection)
         fluxes = SQLiteFluxStorage(connection)
+        candidate_fluxes = SQLiteUnassignedFluxStorage(connection)
         backend = Backend(
             sources=sources,
             maps=SQLiteMapStorage(connection),
@@ -40,8 +41,10 @@ async def sqlite_backend(
             cutouts=SQLiteCutoutStorage(connection),
             lightcurves=PandasLightcurves(fluxes),
             analysis=PandasAnalysis(fluxes),
-            unassigned_sources=SQLiteUnassignedSourceStorage(connection, sources),
-            unassigned_fluxes=SQLiteUnassignedFluxStorage(connection),
+            unassigned_sources=SQLiteUnassignedSourceStorage(
+                connection, candidate_fluxes
+            ),
+            unassigned_fluxes=candidate_fluxes,
         )
         if initialize:
             await backend.setup()
