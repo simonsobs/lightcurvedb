@@ -120,7 +120,7 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
 
     async def replace(self, source: UnassignedSource) -> None:
         """
-        Replace one source row for the non-transactional local backend.
+        Replace one source row in the Parquet file.
         """
         if (table := await self._read_file()) is None:
             raise UnassignedSourceNotFoundException("Table not found")

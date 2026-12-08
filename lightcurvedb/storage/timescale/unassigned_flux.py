@@ -23,9 +23,9 @@ class TimescaleUnassignedFluxMeasurementStorage(
     """
 
     async def setup(self) -> None:
-        async with self.cursor() as cur:
-            await cur.execute(UNASSIGNED_FLUX_MEASUREMENTS_TABLE)
-            await cur.execute(UNASSIGNED_FLUX_INDEXES)
+        await self.setup_schema(
+            UNASSIGNED_FLUX_MEASUREMENTS_TABLE, UNASSIGNED_FLUX_INDEXES
+        )
 
     async def create(self, measurement: UnassignedFluxMeasurement) -> UUID:
         """

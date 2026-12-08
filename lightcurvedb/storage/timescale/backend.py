@@ -10,6 +10,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from lightcurvedb.config import Settings
 from lightcurvedb.storage.postgres.instrument import PostgresInstrumentStorage
+from lightcurvedb.storage.postgres.maps import PostgresMapStorage
 from lightcurvedb.storage.postgres.source import PostgresSourceStorage
 from lightcurvedb.storage.postgres.unassigned_source import (
     PostgresUnassignedSourceStorage,
@@ -24,7 +25,9 @@ from lightcurvedb.storage.timescale.unassigned_flux import (
 )
 
 
-async def generate_timescale_backend(pool: AsyncConnectionPool) -> Backend:
+async def generate_timescale_backend(
+    pool: AsyncConnectionPool, *, initialize: bool = True
+) -> Backend:
     tracer = trace.get_tracer("lightcurvedb-timescale-backend")
     meter = metrics.get_meter("lightcurvedb-timescale-backend")
 
@@ -45,6 +48,7 @@ async def generate_timescale_backend(pool: AsyncConnectionPool) -> Backend:
 
     backend = Backend(
         sources=sources,
+        maps=PostgresMapStorage(pool, tracer=tracer, meter=meter),
         instruments=PostgresInstrumentStorage(pool, tracer=tracer, meter=meter),
         fluxes=fluxes,
         cutouts=TimescaleCutoutStorage(pool, tracer=tracer, meter=meter),
@@ -59,13 +63,16 @@ async def generate_timescale_backend(pool: AsyncConnectionPool) -> Backend:
         unassigned_fluxes=unassigned_fluxes,
     )
 
-    await backend.setup()
+    if initialize:
+        await backend.setup()
 
     return backend
 
 
 @asynccontextmanager
-async def timescale_backend(settings: Settings) -> AsyncIterator[Backend]:
+async def timescale_backend(
+    settings: Settings, *, initialize: bool = True, conninfo: str | None = None
+) -> AsyncIterator[Backend]:
     """
     Get a TimescaleDB storage backend.
     """
@@ -76,7 +83,7 @@ async def timescale_backend(settings: Settings) -> AsyncIterator[Backend]:
     except ImportError:
         pass
 
-    async with AsyncConnectionPool(conninfo=settings.database_url) as pool:
-        backend = await generate_timescale_backend(pool)
+    async with AsyncConnectionPool(conninfo=conninfo or settings.database_url) as pool:
+        backend = await generate_timescale_backend(pool, initialize=initialize)
 
         yield backend

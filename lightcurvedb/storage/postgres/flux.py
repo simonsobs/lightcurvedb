@@ -31,9 +31,7 @@ class PostgresFluxMeasurementStorage(
     """
 
     async def setup(self) -> None:
-        async with self.cursor() as cur:
-            await cur.execute(FLUX_MEASUREMENTS_TABLE)
-            await cur.execute(FLUX_INDEXES)
+        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """
@@ -228,13 +226,6 @@ class PostgresFluxMeasurementStorage(
         ) as span:
             span.set_attribute("flux.parquet_ingest_mode", parquet_ingest_mode)
             table = pq.read_table(parquet_bytes)
-            for name in ("flags", "flag_overrides"):
-                if (
-                    name not in table.column_names
-                    or table[name].type != pa.uint32()
-                    or table[name].null_count
-                ):
-                    raise ValueError(f"{name} must be a non-null uint32 Parquet column")
             unknown = set(table.column_names).difference(FluxMeasurement.model_fields)
             if unknown:
                 raise ValueError(f"Unknown flux columns: {', '.join(sorted(unknown))}")

@@ -14,6 +14,7 @@ from lightcurvedb.storage.postgres.cutout import PostgresCutoutStorage
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
 from lightcurvedb.storage.postgres.instrument import PostgresInstrumentStorage
 from lightcurvedb.storage.postgres.lightcurves import PostgresLightcurveProvider
+from lightcurvedb.storage.postgres.maps import PostgresMapStorage
 from lightcurvedb.storage.postgres.source import PostgresSourceStorage
 from lightcurvedb.storage.postgres.unassigned_flux import (
     PostgresUnassignedFluxMeasurementStorage,
@@ -24,7 +25,9 @@ from lightcurvedb.storage.postgres.unassigned_source import (
 from lightcurvedb.storage.prototype.backend import Backend
 
 
-async def generate_postgres_backend(pool: AsyncConnectionPool) -> Backend:
+async def generate_postgres_backend(
+    pool: AsyncConnectionPool, *, initialize: bool = True
+) -> Backend:
     tracer = trace.get_tracer("lightcurvedb-postgres-backend")
     meter = metrics.get_meter("lightcurvedb-postgres-backend")
 
@@ -45,6 +48,7 @@ async def generate_postgres_backend(pool: AsyncConnectionPool) -> Backend:
 
     backend = Backend(
         sources=sources,
+        maps=PostgresMapStorage(pool, tracer=tracer, meter=meter),
         instruments=PostgresInstrumentStorage(pool, tracer=tracer, meter=meter),
         fluxes=fluxes,
         cutouts=PostgresCutoutStorage(pool, tracer=tracer, meter=meter),
@@ -59,13 +63,16 @@ async def generate_postgres_backend(pool: AsyncConnectionPool) -> Backend:
         unassigned_fluxes=unassigned_fluxes,
     )
 
-    await backend.setup()
+    if initialize:
+        await backend.setup()
 
     return backend
 
 
 @asynccontextmanager
-async def postgres_backend(settings: Settings) -> AsyncIterator[Backend]:
+async def postgres_backend(
+    settings: Settings, *, initialize: bool = True, conninfo: str | None = None
+) -> AsyncIterator[Backend]:
     """
     Get a PostgreSQL storage backend.
     """
@@ -76,6 +83,6 @@ async def postgres_backend(settings: Settings) -> AsyncIterator[Backend]:
     except ImportError:
         pass
 
-    async with AsyncConnectionPool(conninfo=settings.database_url) as conn:
-        backend = await generate_postgres_backend(conn)
+    async with AsyncConnectionPool(conninfo=conninfo or settings.database_url) as conn:
+        backend = await generate_postgres_backend(conn, initialize=initialize)
         yield backend

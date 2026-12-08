@@ -1,15 +1,78 @@
 LightcurveDB
 ============
 
-Python tools for managing data in the Lightcurve Database. This database stores
-fluxes as a function of time for tracked objects. This package includes simulation
-tools to fill the database with test data.
+LightcurveDB stores lightcurves, source catalogs and map catalogs together on
+every backend. A fixed source has one row and one UUID shared by the catalog
+and its measurements.
 
 Installation - first download the git repository, then
 
 ```
 uv pip install -e .
 ```
+
+### Choosing a backend
+
+Set `LIGHTCURVEDB_BACKEND_TYPE` to `postgres` (the default), `timescale`,
+`sqlite`, or `parquet`. To initialize a local SQLite database on a
+processing host, run
+
+```sh
+export LIGHTCURVEDB_BACKEND_TYPE=sqlite
+export LIGHTCURVEDB_SQLITE_PATH=/data/transients/catalog.sqlite
+lightcurvedb-setup
+```
+
+| Data | Contents | Python access |
+| --- | --- | --- |
+| `lightcurves` | Instruments, measurements, cutouts, unassigned detections and lightcurve queries | `backend.fluxes`, `backend.cutouts`, `backend.lightcurves` |
+| `sources` | Fixed sources, solar system objects, ephemerides and registered lookup services | `backend.sources` |
+| `maps` | Map products, coadds, TODs, coverage, pointing, pipeline status and their links | `backend.maps` |
+
+PostgreSQL and TimescaleDB use the configured `LIGHTCURVEDB_POSTGRES_*`
+connection settings. SQLite uses one database file.
+Parquet uses `LIGHTCURVEDB_PARQUET_BASE_PATH` for typed catalog files and
+the existing per-source observation files.
+
+Parquet catalog reads filter the files directly. Writes update the affected
+catalog files individually. Use one writer per Parquet directory.
+
+SQL catalog writes propagate the driver's constraint exceptions. Python callers
+can catch `sqlite3.IntegrityError` on SQLite or `psycopg.IntegrityError` on
+PostgreSQL and TimescaleDB. Parquet reports catalog conflicts as `CatalogConflict`.
+
+```python
+from lightcurvedb.config import Settings
+from lightcurvedb.models.source_catalog import SolarSystemObject
+
+async def monitor_ceres():
+    async with Settings().backend as backend:
+        return await backend.sources.create_sso(
+            SolarSystemObject(name="Ceres", mpc_id=1, monitored=True),
+        )
+```
+
+Install `lightcurvedb[source-tools,map-tools]` for catalog ingestion,
+the SOCat HTTP and pickle clients, and the MapCat processing utilities.
+The catalog data models and storage adapters ship in the base package.
+The operational guides cover the [source catalog](docs/socat.md) and
+[map catalog](docs/mapcat.md).
+
+### Updating catalog callers
+
+LightcurveDB 0.2 replaces the standalone catalogs' ORM tables and sessions.
+Use the Pydantic records in `lightcurvedb.models.mapcat` with `backend.maps`
+for map operations. Synchronous map processors can use
+`lightcurvedb.toolkit.maps.settings.Settings().client` to call the same map storage.
+Source clients can use `socat.client.db.Client` for Astropy coordinates and times,
+or call `backend.sources` directly.
+The `socat` and `mapcat` Python import names and command names ship in
+the LightcurveDB wheel. For a coordinated source checkout, install
+the LightcurveDB checkout with both extras before installing the pipeline.
+Publish LightcurveDB 0.2 to the installation team's package index before
+releasing the standalone 2.0 compatibility distributions that depend on it.
+
+### Simulation
 
 You can spin up an ephemeral instance of the database with the
 
@@ -43,8 +106,8 @@ available. In Python, use `measurement.flagged` or `cutout.flagged` to test
 whether any flag is active. In SQL the predicate is
 `(flags & ~flag_overrides) <> 0`.
 
-Flux and cutout Parquet files require both mask columns with Parquet type
-`UINT_32` and a value on every row. Write zero for a clear mask.
+Flux and cutout Parquet writers store both mask columns as `UINT_32`.
+Write zero for a clear mask.
 Text labels in `extra.flags` are metadata. Unbinned lightcurves return both
 masks for each measurement. Binned lightcurves use only measurements with
 zero active flags. Fully overridden measurements contribute normally. A bin

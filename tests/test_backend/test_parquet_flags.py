@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from io import BytesIO
 from uuid import uuid4
 
 import pyarrow as pa
@@ -51,3 +52,41 @@ async def test_parquet_round_trip_preserves_masks_and_metadata(tmp_path):
         )
         (curve,) = result.lightcurves.values()
         assert curve.model_dump(mode="json")["extra"] == [{"flags": ["wide_fit"]}]
+
+
+@pytest.mark.asyncio
+async def test_uploaded_photometry_metadata_survives_source_reads(tmp_path):
+    backend = await generate_pandas_backend(tmp_path)
+    source_id = uuid4()
+    metadata = [
+        {"flags": ["wide_fit"], "fit": {"weights": [1.0, 2.0]}},
+        {"flags": None, "fit": {"weights": [3.0]}},
+    ]
+    rows = [
+        {
+            "source_id": str(source_id),
+            "time": datetime(2026, 1, 1, hour, tzinfo=UTC),
+            "module": "i1",
+            "frequency": 90,
+            "ra": 0.0,
+            "dec": 0.0,
+            "ra_uncertainty": None,
+            "dec_uncertainty": None,
+            "flux": 2.0,
+            "flux_err": 0.1,
+            "flags": 0,
+            "flag_overrides": 0,
+            "extra": extra,
+        }
+        for hour, extra in enumerate(metadata)
+    ]
+    upload = BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows), upload)
+    upload.seek(0)
+    await backend.fluxes.ingest_dataframe(upload)
+
+    measurements = await backend.fluxes.get_all_for_source(source_id)
+    assert [row.extra.model_dump() for row in measurements] == metadata
+    curve = await backend.lightcurves.get_frequency_lightcurve(source_id, 90)
+    assert curve.extra == metadata
+    assert curve.measurement_id == [row.measurement_id for row in measurements]

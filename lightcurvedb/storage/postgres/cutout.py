@@ -36,9 +36,7 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
         """
         Set up the cutout storage system (e.g. create the tables).
         """
-        async with self.cursor() as cur:
-            await cur.execute(CUTOUT_SCHEMA)
-            await cur.execute(CUTOUT_INDEXES)
+        await self.setup_schema(CUTOUT_SCHEMA, CUTOUT_INDEXES)
 
     async def create(self, cutout: Cutout) -> UUID:
         """

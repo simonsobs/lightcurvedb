@@ -7,7 +7,6 @@ from typing import Iterable
 from uuid import UUID
 
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 from asyncer import asyncify
 from typing_extensions import Literal
@@ -16,6 +15,24 @@ from uuid_extensions import uuid7
 from lightcurvedb.models.exceptions import FluxMeasurementNotFoundException
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
+
+
+def measurements_frame(measurements: list[FluxMeasurement]) -> pd.DataFrame:
+    """Index observations by ID and normalize their times for pandas calculations."""
+    rows = []
+    for measurement in measurements:
+        row = measurement.model_dump(exclude={"extra"})
+        row["extra"] = (
+            measurement.extra.model_dump(exclude_unset=True)
+            if measurement.extra is not None
+            else None
+        )
+        rows.append(row)
+    frame = pd.DataFrame.from_records(
+        rows, columns=list(FluxMeasurement.model_fields)
+    ).set_index("measurement_id")
+    frame["time"] = pd.to_datetime(frame["time"], utc=True)
+    return frame
 
 
 class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
@@ -30,6 +47,9 @@ class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
 
     def _source_path(self, source_id: UUID) -> Path:
         return self.base_path / f"{source_id}.parquet"
+
+    async def observed_source_ids(self) -> list[UUID]:
+        return [UUID(path.stem) for path in self.base_path.glob("*.parquet")]
 
     def _read_file_sync(self, source_id: UUID) -> pd.DataFrame | None:
         path = self._source_path(source_id)
@@ -126,20 +146,13 @@ class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
         """
         Retrieve all flux measurements for a given source.
         """
-        if not self.base_path.exists():
-            return []
-
         table = await self._read_file(source_id)
         if table is None:
             return []
-
-        measurements = []
-        for _, row in table.iterrows():
-            data = row.to_dict()
-            data["measurement_id"] = row.name
-            measurements.append(FluxMeasurement.model_validate(data))
-
-        return measurements
+        return [
+            FluxMeasurement.model_validate(row)
+            for row in table.reset_index(names="measurement_id").to_dict("records")
+        ]
 
     async def create_batch(
         self,
@@ -178,15 +191,7 @@ class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
         """
         Bulk insert from a DataFrame, usually a transferred Parquet file.
         """
-        table = pq.read_table(parquet_bytes)
-        for name in ("flags", "flag_overrides"):
-            if (
-                name not in table.column_names
-                or table[name].type != pa.uint32()
-                or table[name].null_count
-            ):
-                raise ValueError(f"{name} must be a non-null uint32 Parquet column")
-        df = table.to_pandas()
+        df = pd.read_parquet(parquet_bytes)
 
         df["source_id"] = [
             str(self._parse_source_id(source_id))

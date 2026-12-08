@@ -16,9 +16,7 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
     """
 
     async def setup(self) -> None:
-        async with self.cursor() as cur:
-            await cur.execute(FLUX_MEASUREMENTS_TABLE)
-            await cur.execute(FLUX_INDEXES)
+        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """

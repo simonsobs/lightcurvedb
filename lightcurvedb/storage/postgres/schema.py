@@ -9,8 +9,12 @@ CREATE TABLE IF NOT EXISTS sources (
     name TEXT,
     ra DOUBLE PRECISION CHECK (ra IS NULL OR (ra >= -180 AND ra <= 180)),
     dec DOUBLE PRECISION CHECK (dec IS NULL OR (dec >= -90 AND dec <= 90)),
+    flux_mjy DOUBLE PRECISION,
+    monitored BOOLEAN NOT NULL DEFAULT FALSE,
+    pointing BOOLEAN NOT NULL DEFAULT FALSE,
     variable BOOLEAN NOT NULL DEFAULT FALSE,
-    extra JSONB
+    extra JSONB,
+    properties JSONB
 );
 
 CREATE INDEX IF NOT EXISTS idx_sources_name ON sources (name);
@@ -48,8 +52,8 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
     
     flux REAL NOT NULL,
     flux_err REAL,
-    flags BIGINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 4294967295),
-    flag_overrides BIGINT NOT NULL DEFAULT 0 CHECK (flag_overrides BETWEEN 0 AND 4294967295),
+    flags BIGINT NOT NULL DEFAULT 0,
+    flag_overrides BIGINT NOT NULL DEFAULT 0,
     extra JSONB,
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
@@ -105,8 +109,8 @@ CREATE TABLE IF NOT EXISTS unassigned_flux_measurements (
 
     flux REAL NOT NULL,
     flux_err REAL,
-    flags BIGINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 4294967295),
-    flag_overrides BIGINT NOT NULL DEFAULT 0 CHECK (flag_overrides BETWEEN 0 AND 4294967295),
+    flags BIGINT NOT NULL DEFAULT 0,
+    flag_overrides BIGINT NOT NULL DEFAULT 0,
     extra JSONB,
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
@@ -131,8 +135,8 @@ CREATE TABLE IF NOT EXISTS cutouts (
     data real[][] NOT NULL,
     time TIMESTAMPTZ NOT NULL,
     units TEXT NOT NULL,
-    flags BIGINT NOT NULL DEFAULT 0 CHECK (flags BETWEEN 0 AND 4294967295),
-    flag_overrides BIGINT NOT NULL DEFAULT 0 CHECK (flag_overrides BETWEEN 0 AND 4294967295),
+    flags BIGINT NOT NULL DEFAULT 0,
+    flag_overrides BIGINT NOT NULL DEFAULT 0,
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
 )

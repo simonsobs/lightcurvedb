@@ -48,8 +48,7 @@ class PostgresUnassignedSourceStorage(
         self.sources = sources
 
     async def setup(self) -> None:
-        async with self.cursor() as cur:
-            await cur.execute(UNASSIGNED_SOURCES_TABLE)
+        await self.setup_schema(UNASSIGNED_SOURCES_TABLE)
 
     async def create(self, source: UnassignedSource) -> UUID:
         """
@@ -314,14 +313,11 @@ class PostgresUnassignedSourceStorage(
                                 if command.external_evidence is not None
                                 else None
                             )
-                            canonical_source_id = await self.sources.create_with_cursor(
-                                cursor,
-                                Source(
-                                    name=source_name,
-                                    ra=source["ra"],
-                                    dec=source["dec"],
-                                ),
+                            canonical = Source(
+                                name=source_name, ra=source["ra"], dec=source["dec"]
                             )
+                            with self.sources.on_connection(connection) as sources:
+                                canonical_source_id = await sources.create(canonical)
 
                             await cursor.execute(
                                 materialize_measurements_query,
