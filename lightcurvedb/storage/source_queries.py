@@ -25,7 +25,7 @@ from lightcurvedb.models.source_catalog import (
 )
 
 FIXED_SOURCE_FILTER = """
-    ra IS NOT NULL AND dec IS NOT NULL AND NOT EXISTS (
+    NOT is_unassigned AND ra IS NOT NULL AND dec IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM solarsystem_objects
         WHERE sso_id = sources.source_id OR sso_id = sources.socat_id
     )
@@ -182,7 +182,7 @@ class SourceQueries(ABC):
         """
         Select fixed sources in source ID order.
 
-        A fixed source has both coordinates and neither its native ID nor its
+        A fixed catalog source has both coordinates and neither its native ID nor its
         SOCat alias identifies a registered solar system object.
 
         Parameters

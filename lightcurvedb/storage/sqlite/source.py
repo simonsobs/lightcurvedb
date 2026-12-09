@@ -20,7 +20,6 @@ from lightcurvedb.models.source_catalog import (
     SolarSystemObject,
 )
 from lightcurvedb.storage.source_queries import (
-    FIXED_SOURCE_FILTER,
     SourceQueries,
     ephemeris_record,
     patched_record,
@@ -73,16 +72,18 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
 
     async def update(self, source: Source) -> None:
         async with self.connection.transaction():
+            await self.get(source.source_id)
             self.update_row(source, "source_id")
 
     async def get(self, source_id: UUID) -> Source:
-        return await self.one(source_id=source_id)
+        return await self.one(source_id=source_id, is_unassigned=False)
 
     async def get_by_socat_id(self, socat_id: UUID) -> Source:
         """Look up a native identifier first, followed by its SOCat alias."""
         rows = await self.select(
-            "WHERE socat_id = ?1 OR source_id = ?1 ORDER BY (source_id = ?1) DESC LIMIT 1",
-            (str(socat_id),),
+            "WHERE NOT is_unassigned AND (socat_id = ? OR source_id = ?) "
+            "ORDER BY (source_id = ?) DESC LIMIT 1",
+            (str(socat_id),) * 3,
         )
         if not rows:
             raise SourceNotFoundException(f"Source with SOCat ID {socat_id} not found")
@@ -90,7 +91,7 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
         return rows[0]
 
     async def get_all(self) -> list[Source]:
-        return await self.select("ORDER BY source_id")
+        return await self.select("WHERE NOT is_unassigned ORDER BY source_id")
 
     async def get_in_bounds(
         self, ra_min: float, ra_max: float, dec_min: float, dec_max: float
@@ -98,18 +99,29 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
         """Select sources in inclusive signed RA and declination bounds, in degrees."""
         ra_operator = "OR" if ra_min > ra_max else "AND"
         return await self.select(
-            f"WHERE (ra >= ? {ra_operator} ra <= ?) AND dec BETWEEN ? AND ? "
+            f"WHERE NOT is_unassigned AND (ra >= ? {ra_operator} ra <= ?) AND dec BETWEEN ? AND ? "
             "ORDER BY source_id",
             (ra_min, ra_max, dec_min, dec_max),
         )
 
     async def delete(self, source_id: UUID) -> None:
         async with self.connection.transaction() as db:
-            cursor = db.execute(
-                "DELETE FROM sources WHERE source_id=?", (str(source_id),)
-            )
-            if not cursor.rowcount:
+            row = db.execute(
+                "SELECT status FROM sources WHERE source_id = ? AND NOT is_unassigned",
+                (str(source_id),),
+            ).fetchone()
+            if row is None:
                 raise SourceNotFoundException(f"Source {source_id} not found")
+
+            if row["status"] is None:
+                db.execute("DELETE FROM sources WHERE source_id = ?", (str(source_id),))
+            else:
+                db.execute(
+                    """UPDATE sources SET is_unassigned = TRUE, socat_id = NULL, name = NULL,
+                       flux_mjy = NULL, monitored = FALSE, pointing = FALSE, variable = FALSE,
+                       extra = NULL, properties = NULL WHERE source_id = ?""",
+                    (str(source_id),),
+                )
 
     async def update_fixed(self, source_id: UUID, changes: dict[str, Any]) -> Source:
         """Patch a fixed source by its native ID."""
@@ -125,12 +137,10 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
 
     async def delete_fixed(self, source_id: UUID, missing_ok: bool = False) -> None:
         """Delete a fixed source by its native ID."""
-        async with self.connection.transaction() as db:
-            cur = db.execute(
-                f"DELETE FROM sources WHERE source_id = ? AND {FIXED_SOURCE_FILTER}",
-                (str(source_id),),
-            )
-            if not cur.rowcount and not missing_ok:
+        async with self.connection.transaction():
+            if await self.fixed_sources(source_id=source_id):
+                await self.delete(source_id)
+            elif not missing_ok:
                 raise CatalogNotFound(f"No fixed source with ID {source_id}")
 
     async def create_sso(self, obj: SolarSystemObject) -> SolarSystemObject:
@@ -163,7 +173,7 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
             return obj
 
     async def delete_sso(self, sso_id: UUID, missing_ok: bool = False) -> None:
-        """Delete the object and its ephemeris, clearing positions on linked sources."""
+        """Delete the object and its ephemeris, preserving candidate positions."""
         async with self.connection.transaction() as db:
             cur = db.execute(
                 "DELETE FROM solarsystem_objects WHERE sso_id=?", (str(sso_id),)
@@ -171,8 +181,9 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
 
             if cur.rowcount:
                 db.execute(
-                    "UPDATE sources SET ra=NULL, dec=NULL WHERE source_id=?1 OR socat_id=?1",
-                    (str(sso_id),),
+                    "UPDATE sources SET ra=NULL, dec=NULL WHERE status IS NULL "
+                    "AND (source_id=:id OR socat_id=:id)",
+                    {"id": str(sso_id)},
                 )
             elif not missing_ok:
                 raise CatalogNotFound(f"No solar system object with ID {sso_id}")

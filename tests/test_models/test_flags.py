@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 
-from lightcurvedb.models.flags import MeasurementFlags
+from lightcurvedb.models.flags import MeasurementFlags, PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.models.lightcurves import FrequencyLightcurve, InstrumentLightcurve
 
@@ -29,10 +29,16 @@ def test_flux_tuple_preserves_column_order():
         "extra": {"flags": ["simulation"]},
         "flags": 5,
         "flag_overrides": 4,
+        "assignment": 2,
     }
     measurement = FluxMeasurement(**columns)
     assert tuple(FluxMeasurement.model_fields) == tuple(columns)
     assert measurement.model_dump_tuple() == tuple(columns.values())
+
+
+@pytest.mark.parametrize("code", [-65534, 65536])
+def test_assignment_preserves_unclassified_codes(code):
+    assert MeasurementFlags(assignment=code).assignment == code
 
 
 @pytest.mark.parametrize(
@@ -66,12 +72,14 @@ def test_lightcurve_measurement_retains_masks_and_labels(model, module):
         flux_err=[0.1],
         flags=[0x80000001],
         flag_overrides=[1],
+        assignment=[2],
         extra=[{"flags": ["simulation"]}],
     )
     (measurement,) = curve
     assert measurement.extra.flags == ["simulation"]
     assert (measurement.flags, measurement.flag_overrides) == (0x80000001, 1)
     assert measurement.flagged
+    assert measurement.assignment == PhotometryAssignment.ASSIGNED
 
 
 @pytest.mark.parametrize(
