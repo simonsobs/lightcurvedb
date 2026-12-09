@@ -1,6 +1,9 @@
 from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 from lightcurvedb.storage.prototype.cutout import ProvidesCutoutStorage
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
+from lightcurvedb.storage.prototype.historical_extraction import (
+    ProvidesHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.prototype.instrument import ProvidesInstrumentStorage
 from lightcurvedb.storage.prototype.lightcurves import ProvidesLightcurves
 from lightcurvedb.storage.prototype.maps import ProvidesMapStorage
@@ -23,6 +26,7 @@ class Backend:
     analysis: ProvidesAnalysis
     unassigned_sources: ProvidesUnassignedSourceStorage
     unassigned_fluxes: ProvidesUnassignedFluxMeasurementStorage
+    historical_extractions: ProvidesHistoricalExtractionStorage | None
 
     def __init__(
         self,
@@ -35,6 +39,7 @@ class Backend:
         analysis: ProvidesAnalysis,
         unassigned_sources: ProvidesUnassignedSourceStorage,
         unassigned_fluxes: ProvidesUnassignedFluxMeasurementStorage,
+        historical_extractions: ProvidesHistoricalExtractionStorage | None = None,
     ) -> None:
         self.sources = sources
         self.maps = maps
@@ -45,6 +50,7 @@ class Backend:
         self.lightcurves = lightcurves
         self.unassigned_sources = unassigned_sources
         self.unassigned_fluxes = unassigned_fluxes
+        self.historical_extractions = historical_extractions
 
     async def setup(self) -> None:
         """Create the observation and catalog schemas for this backend."""
@@ -57,3 +63,5 @@ class Backend:
         await self.analysis.setup()
         await self.unassigned_sources.setup()
         await self.unassigned_fluxes.setup()
+        if self.historical_extractions is not None:
+            await self.historical_extractions.setup()

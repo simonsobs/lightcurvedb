@@ -1,16 +1,29 @@
 """Unassigned-source review workflow coverage for every backend."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from lightcurvedb.models import (
     CandidateReviewConflictError,
+    Cutout,
+    FluxMeasurement,
+    HistoricalExtractionUnavailableError,
+    Source,
+    SourceNotFoundException,
     UnassignedFluxMeasurement,
     UnassignedSource,
 )
+from lightcurvedb.models.exceptions import FluxMeasurementNotFoundException
+from lightcurvedb.models.flux import MapPhotometryKey, MeasurementMetadata
 from lightcurvedb.models.review import CandidateDecisionCommand, CandidateMergeCommand
+from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 
 
 async def _create_candidate(backend, *, source_id, now, instrument, offset_minutes=0):
@@ -39,6 +52,18 @@ async def _create_candidate(backend, *, source_id, now, instrument, offset_minut
     )
     await backend.unassigned_fluxes.create(measurement)
     return source, measurement
+
+
+@pytest.mark.parametrize("outcome", ["noise", "external_match"])
+def test_only_novel_reviews_can_queue_historical_extraction(outcome):
+    with pytest.raises(ValidationError, match="requires a novel source decision"):
+        CandidateDecisionCommand(
+            source_id=uuid4(),
+            expected_version=1,
+            outcome=outcome,
+            reviewer="test-reviewer",
+            queue_historical_extraction=True,
+        )
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -123,6 +148,8 @@ async def test_terminal_decisions_materialize_directly_and_retain_metadata(backe
     )
 
     assert noise.canonical_source_id is None
+    assert noise.historical_extraction_id is None
+    assert accepted.historical_extraction_id is None
     assert (
         await backend.unassigned_sources.get(noise_source.source_id)
     ).status == "noise"
@@ -169,3 +196,181 @@ async def test_terminal_decision_allows_an_empty_candidate(backend):
     assert (await backend.unassigned_sources.get(source.source_id)).status == "novel"
 
     await backend.sources.delete(source_id=decision.canonical_source_id)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_novel_decision_can_queue_historical_extraction(backend):
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=now, instrument=instrument
+    )
+    command = CandidateDecisionCommand(
+        source_id=source.source_id,
+        expected_version=1,
+        outcome="novel",
+        reviewer="test-reviewer",
+        novel_name="Historical extraction target",
+        queue_historical_extraction=True,
+    )
+
+    storage = backend.historical_extractions
+    if storage is None:
+        with pytest.raises(HistoricalExtractionUnavailableError):
+            await backend.unassigned_sources.decide(command)
+        assert (await backend.unassigned_sources.get(source.source_id)).status == (
+            "unmatched"
+        )
+        return
+
+    result = await backend.unassigned_sources.decide(command)
+    assert result.historical_extraction_id is not None
+    run = await storage.get_run(result.historical_extraction_id)
+    assert run is not None
+    assert run.source_id == result.canonical_source_id
+    assert run.status == "queued"
+    assert run.created_at == run.updated_at
+    assert (await backend.fluxes.get(measurement.measurement_id)).source_id == (
+        run.source_id
+    )
+    reviewed = await backend.unassigned_sources.get(source.source_id)
+    assert reviewed.review_metadata["historical_extraction_id"] == str(
+        run.extraction_id
+    )
+
+    with pytest.raises(CandidateReviewConflictError):
+        await backend.unassigned_sources.decide(command)
+    assert [
+        r for r in await storage.list_runs("queued") if r.source_id == run.source_id
+    ] == [run]
+
+    with pytest.raises(ValueError, match="Cannot change extraction status"):
+        await storage.update_status(run, "completed")
+
+    first, second = await asyncio.gather(
+        storage.update_status(run, "running"), storage.update_status(run, "running")
+    )
+    assert (first is None) != (second is None)
+    running = first or second
+    assert running.updated_at > run.updated_at
+
+    failed = await storage.update_status(
+        running, "failed", last_error="Slurm job failed"
+    )
+    assert failed is not None
+    assert failed.last_error == "Slurm job failed"
+    queued_again = await storage.update_status(failed, "queued")
+    assert queued_again is not None
+    assert queued_again.last_error is None
+    retry = await storage.update_status(queued_again, "running")
+    assert retry is not None
+
+    assert await storage.update_status(running, "completed") is None
+    completed = await storage.update_status(retry, "completed")
+    assert completed is not None
+    assert completed.status == "completed"
+    assert await storage.get_run(run.extraction_id) == completed
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
+    fluxes = backend.fluxes
+    if not isinstance(fluxes, PostgresFluxMeasurementStorage):
+        pytest.skip("Requires a transactional map photometry writer")
+
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source_id = await backend.sources.create(Source(ra=12.5, dec=-34.5))
+    key = MapPhotometryKey(
+        map_id=uuid4(),
+        map_kind="depth1_map",
+        mapcat_catalog="lat-depth1",
+        photometry_product="forced",
+    )
+    live = FluxMeasurement(
+        measurement_id=uuid4(),
+        source_id=source_id,
+        frequency=instrument.frequency,
+        module=instrument.module,
+        time=now,
+        ra=12.5,
+        dec=-34.5,
+        ra_uncertainty=0.01,
+        dec_uncertainty=0.01,
+        flux=1.5,
+        flux_err=0.2,
+        extra=MeasurementMetadata(**key.model_dump(mode="json")),
+    )
+    retry = live.model_copy(
+        update={"measurement_id": uuid4(), "time": live.time + timedelta(seconds=1)}
+    )
+    cutout = Cutout(
+        time=live.time,
+        units="Jy",
+        data=[[1.0]],
+        frequency=live.frequency,
+        module=live.module,
+    )
+    live_id, retry_id = await asyncio.gather(
+        fluxes.create_for_map(live, cutout=cutout),
+        fluxes.create_for_map(retry, cutout=cutout),
+    )
+    assert live_id == retry_id
+    assert (await fluxes.get(live_id)).map_photometry_key == key
+    assert len(await fluxes.get_all_for_source(source_id)) == 1
+    async with fluxes.cursor() as cursor:
+        await cursor.execute(
+            "SELECT measurement_id FROM cutouts WHERE source_id = %s", (source_id,)
+        )
+        assert await cursor.fetchall() == [(live_id,)]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_historical_queue_failure_rolls_back_review(backend, monkeypatch):
+    storage = backend.historical_extractions
+    if storage is None:
+        pytest.skip("Requires a transactional backend")
+
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=now, instrument=instrument
+    )
+    enqueue = PostgresHistoricalExtractionStorage.enqueue_with_cursor
+    source_id = None
+    extraction_id = None
+
+    async def fail_enqueue(cursor, **kwargs):
+        nonlocal source_id, extraction_id
+        source_id = kwargs["source_id"]
+        extraction_id = await enqueue(cursor, **kwargs)
+        raise RuntimeError("simulated queue failure")
+
+    monkeypatch.setattr(
+        PostgresHistoricalExtractionStorage,
+        "enqueue_with_cursor",
+        staticmethod(fail_enqueue),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated queue failure"):
+        await backend.unassigned_sources.decide(
+            CandidateDecisionCommand(
+                source_id=source.source_id,
+                expected_version=1,
+                outcome="novel",
+                reviewer="test-reviewer",
+                novel_name="Rolled back target",
+                queue_historical_extraction=True,
+            )
+        )
+
+    assert source_id is not None
+    assert extraction_id is not None
+    assert await storage.get_run(extraction_id) is None
+    assert (await backend.unassigned_sources.get(source.source_id)).status == (
+        "unmatched"
+    )
+    with pytest.raises(SourceNotFoundException):
+        await backend.sources.get(source_id)
+    with pytest.raises(FluxMeasurementNotFoundException):
+        await backend.fluxes.get(measurement.measurement_id)

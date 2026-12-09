@@ -12,13 +12,25 @@ from uuid import UUID
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pydantic
-from psycopg.rows import class_row
+from psycopg.rows import class_row, tuple_row
 from uuid_extensions import uuid7
 
 from lightcurvedb.config import settings
-from lightcurvedb.models.flux import FluxMeasurement
+from lightcurvedb.models.cutout import Cutout
+from lightcurvedb.models.flux import FluxMeasurement, MapPhotometryKey
+from lightcurvedb.storage.postgres.cutout import INSERT_CUTOUT
+from lightcurvedb.storage.postgres.map_photometry import (
+    INSERT_MAP_MEASUREMENT,
+    find_map_measurement,
+    lock_map_photometry,
+)
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
-from lightcurvedb.storage.postgres.schema import FLUX_INDEXES, FLUX_MEASUREMENTS_TABLE
+from lightcurvedb.storage.postgres.schema import (
+    FLUX_INDEXES,
+    FLUX_MAP_PROVENANCE_COLUMNS,
+    FLUX_MAP_PROVENANCE_UNIQUE_INDEX,
+    FLUX_MEASUREMENTS_TABLE,
+)
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
 
 
@@ -31,12 +43,20 @@ class PostgresFluxMeasurementStorage(
     """
 
     async def setup(self) -> None:
-        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
+        await self.setup_schema(
+            FLUX_MEASUREMENTS_TABLE,
+            FLUX_INDEXES,
+            FLUX_MAP_PROVENANCE_COLUMNS,
+            FLUX_MAP_PROVENANCE_UNIQUE_INDEX,
+        )
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """
         Insert single measurement.
         """
+
+        if measurement.map_photometry_key is not None:
+            return await self.create_for_map(measurement)
 
         query = """
             INSERT INTO flux_measurements (
@@ -66,6 +86,40 @@ class PostgresFluxMeasurementStorage(
                     raise ValueError("INSERT RETURNING measurement_id returned no row")
                 return row[0]
 
+    async def create_for_map(
+        self, measurement: FluxMeasurement, *, cutout: Cutout | None = None
+    ) -> UUID:
+        """Insert a measurement and optional cutout once for its source and map."""
+        key = measurement.map_photometry_key
+        if key is None:
+            raise ValueError("Complete map photometry provenance is required")
+        identity = {"source_id": measurement.source_id, **key.model_dump()}
+        async with self.cursor(row_factory=tuple_row) as cur:
+            await lock_map_photometry(cur, identity)
+            existing = await find_map_measurement(cur, identity)
+            if existing is not None:
+                return existing[0]
+
+            params = measurement.model_dump()
+            extra = measurement.extra.model_dump(
+                exclude=set(MapPhotometryKey.model_fields)
+            )
+            params["extra"] = json.dumps(extra) if extra else None
+            await cur.execute(INSERT_MAP_MEASUREMENT, {**params, **identity})
+            if cutout is not None:
+                await cur.execute(
+                    INSERT_CUTOUT,
+                    {
+                        **cutout.model_dump(),
+                        "measurement_id": measurement.measurement_id,
+                        "source_id": measurement.source_id,
+                        "time": measurement.time,
+                        "frequency": measurement.frequency,
+                        "module": measurement.module,
+                    },
+                )
+        return measurement.measurement_id
+
     async def create_batch(
         self,
         measurements: list[FluxMeasurement],
@@ -75,6 +129,15 @@ class PostgresFluxMeasurementStorage(
         Bulk insert. Allows for over-ride of the dumper otherwise reads
         from the settings.
         """
+        legacy_measurements = []
+        for measurement in measurements:
+            if measurement.map_photometry_key is None:
+                legacy_measurements.append(measurement)
+            else:
+                await self.create_for_map(measurement)
+        if not legacy_measurements:
+            return
+        measurements = legacy_measurements
         bulk_insert_mode = bulk_insert_mode or settings.bulk_insert_mode
 
         with self.tracer.start_as_current_span(

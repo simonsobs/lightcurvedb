@@ -38,6 +38,12 @@ CREATE INDEX IF NOT EXISTS idx_flux_measurements_measurement_id
     ON flux_measurements (measurement_id);
 """
 
+FLUX_MAP_PROVENANCE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_flux_source_map_product
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_kind, map_id)
+    WHERE map_id IS NOT NULL;
+"""
+
 UNASSIGNED_FLUX_MEASUREMENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS unassigned_flux_measurements (
     measurement_id UUID NOT NULL DEFAULT gen_random_uuid(),

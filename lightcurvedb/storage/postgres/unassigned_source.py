@@ -19,6 +19,9 @@ from lightcurvedb.models.review import (
     CandidateReviewDecision,
     decision_metadata,
 )
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
 from lightcurvedb.storage.postgres.schema import (
     UNASSIGNED_SOURCES_TABLE,
@@ -286,6 +289,7 @@ class PostgresUnassignedSourceStorage(
             span.set_attribute("unassigned_source.outcome", command.outcome)
 
             canonical_source_id = None
+            historical_extraction_id = None
 
             async with self.pool.connection() as connection:
                 async with connection.transaction():
@@ -327,6 +331,12 @@ class PostgresUnassignedSourceStorage(
                                 },
                             )
 
+                            if command.queue_historical_extraction:
+                                historical_extraction_id = await PostgresHistoricalExtractionStorage.enqueue_with_cursor(
+                                    cursor,
+                                    source_id=canonical_source_id,
+                                )
+
                         await cursor.execute(
                             update_source_query,
                             {
@@ -337,6 +347,7 @@ class PostgresUnassignedSourceStorage(
                                     decision_metadata(
                                         command,
                                         canonical_source_id=canonical_source_id,
+                                        historical_extraction_id=historical_extraction_id,
                                     )
                                 ),
                             },
@@ -346,6 +357,7 @@ class PostgresUnassignedSourceStorage(
             source_id=command.source_id,
             outcome=command.outcome,
             canonical_source_id=canonical_source_id,
+            historical_extraction_id=historical_extraction_id,
         )
 
     @staticmethod

@@ -18,7 +18,10 @@ from lightcurvedb.models import (
     Source,
     UnassignedSource,
 )
-from lightcurvedb.models.exceptions import UnassignedSourceNotFoundException
+from lightcurvedb.models.exceptions import (
+    HistoricalExtractionUnavailableError,
+    UnassignedSourceNotFoundException,
+)
 from lightcurvedb.models.review import (
     CandidateDecisionCommand,
     CandidateMerge,
@@ -202,6 +205,11 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         """
         Record one terminal decision with best-effort local writes.
         """
+        if command.queue_historical_extraction:
+            raise HistoricalExtractionUnavailableError(
+                "Queuing historical extraction requires a PostgreSQL or TimescaleDB backend"
+            )
+
         source = await self.get(command.source_id)
 
         self._validate_unmatched(

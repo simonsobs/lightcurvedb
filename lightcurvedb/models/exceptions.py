@@ -45,3 +45,7 @@ class CandidateReviewConflictError(StorageException):
     """
 
     pass
+
+
+class HistoricalExtractionUnavailableError(StorageException):
+    """This backend cannot queue a historical extraction with a candidate review."""

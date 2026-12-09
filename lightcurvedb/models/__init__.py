@@ -1,6 +1,7 @@
 from .cutout import Cutout
 from .exceptions import (
     CandidateReviewConflictError,
+    HistoricalExtractionUnavailableError,
     InstrumentNotFoundException,
     SourceNotFoundException,
     StorageException,
@@ -8,6 +9,7 @@ from .exceptions import (
     UnassignedSourceNotFoundException,
 )
 from .flux import FluxMeasurement, MeasurementMetadata
+from .historical_extraction import HistoricalExtractionRun
 from .instrument import Instrument
 from .review import (
     CandidateDecisionCommand,
@@ -28,6 +30,8 @@ __all__ = [
     "CrossMatch",
     "Cutout",
     "FluxMeasurement",
+    "HistoricalExtractionRun",
+    "HistoricalExtractionUnavailableError",
     "MeasurementMetadata",
     "Source",
     "SourceMetadata",

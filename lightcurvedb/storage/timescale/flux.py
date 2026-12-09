@@ -7,7 +7,14 @@ from uuid import UUID
 
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
-from lightcurvedb.storage.timescale.schema import FLUX_INDEXES, FLUX_MEASUREMENTS_TABLE
+from lightcurvedb.storage.postgres.schema import (
+    FLUX_MAP_PROVENANCE_COLUMNS,
+)
+from lightcurvedb.storage.timescale.schema import (
+    FLUX_INDEXES,
+    FLUX_MAP_PROVENANCE_INDEX,
+    FLUX_MEASUREMENTS_TABLE,
+)
 
 
 class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
@@ -16,12 +23,20 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
     """
 
     async def setup(self) -> None:
-        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
+        await self.setup_schema(
+            FLUX_MEASUREMENTS_TABLE,
+            FLUX_INDEXES,
+            FLUX_MAP_PROVENANCE_COLUMNS,
+            FLUX_MAP_PROVENANCE_INDEX,
+        )
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """
         Insert or update a measurement, preserving its existing ID on conflict.
         """
+        if measurement.map_photometry_key is not None:
+            return await self.create_for_map(measurement)
+
         query = """
             INSERT INTO flux_measurements (
                 measurement_id, frequency, module, source_id, time, ra, dec,
