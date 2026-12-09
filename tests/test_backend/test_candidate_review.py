@@ -283,7 +283,7 @@ async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
     source_id = await backend.sources.create(Source(ra=12.5, dec=-34.5))
     key = MapPhotometryKey(
         map_id=uuid4(),
-        map_kind="depth1_map",
+        map_type="depth1_map",
         mapcat_catalog="lat-depth1",
         photometry_product="forced",
     )

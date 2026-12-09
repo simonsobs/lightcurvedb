@@ -86,14 +86,14 @@ CREATE INDEX IF NOT EXISTS idx_flux_time
 FLUX_MAP_PROVENANCE_COLUMNS = """
 ALTER TABLE flux_measurements
     ADD COLUMN IF NOT EXISTS map_id UUID,
-    ADD COLUMN IF NOT EXISTS map_kind TEXT,
+    ADD COLUMN IF NOT EXISTS map_type TEXT,
     ADD COLUMN IF NOT EXISTS mapcat_catalog TEXT,
     ADD COLUMN IF NOT EXISTS photometry_product TEXT;
 """
 
 FLUX_MAP_PROVENANCE_UNIQUE_INDEX = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_source_map_product
-    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_kind, map_id)
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
     WHERE map_id IS NOT NULL;
 """
 

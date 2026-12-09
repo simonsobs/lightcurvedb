@@ -11,7 +11,7 @@ from pydantic import Field as PydanticField
 
 from .flags import MeasurementFlags
 
-MapKind = Literal["depth1_map", "coadd"]
+MapType = Literal["depth1_map", "coadd"]
 NonEmptyName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -19,7 +19,7 @@ class MapPhotometryKey(BaseModel):
     """The map and product for one source's measurement or exception."""
 
     map_id: UUID
-    map_kind: MapKind
+    map_type: MapType
     mapcat_catalog: NonEmptyName
     photometry_product: NonEmptyName
 

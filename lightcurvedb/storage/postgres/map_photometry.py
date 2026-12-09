@@ -6,7 +6,7 @@ from psycopg import AsyncCursor
 
 MAP_PHOTOMETRY_WHERE = """
     source_id = %(source_id)s AND mapcat_catalog = %(mapcat_catalog)s
-    AND photometry_product = %(photometry_product)s AND map_kind = %(map_kind)s
+    AND photometry_product = %(photometry_product)s AND map_type = %(map_type)s
     AND map_id = %(map_id)s
 """
 
@@ -14,12 +14,12 @@ INSERT_MAP_MEASUREMENT = """
     INSERT INTO flux_measurements (
         measurement_id, frequency, module, source_id, time, ra, dec,
         ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides,
-        map_id, map_kind, mapcat_catalog, photometry_product
+        map_id, map_type, mapcat_catalog, photometry_product
     ) VALUES (
         %(measurement_id)s, %(frequency)s, %(module)s, %(source_id)s, %(time)s,
         %(ra)s, %(dec)s, %(ra_uncertainty)s, %(dec_uncertainty)s,
         %(flux)s, %(flux_err)s, %(extra)s, %(flags)s, %(flag_overrides)s,
-        %(map_id)s, %(map_kind)s, %(mapcat_catalog)s, %(photometry_product)s
+        %(map_id)s, %(map_type)s, %(mapcat_catalog)s, %(photometry_product)s
     )
 """
 
@@ -32,7 +32,7 @@ async def lock_map_photometry(cursor: AsyncCursor, params: dict) -> None:
                 "source_id",
                 "mapcat_catalog",
                 "photometry_product",
-                "map_kind",
+                "map_type",
                 "map_id",
             )
         ]
