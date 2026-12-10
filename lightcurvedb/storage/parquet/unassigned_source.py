@@ -2,23 +2,16 @@
 Parquet implementation of unassigned source storage.
 """
 
-import json
 from asyncio import to_thread
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-import astropy.units as u
 import pandas as pd
 import pyarrow.compute as pc
-from astropy.coordinates import SkyCoord
 
-from lightcurvedb.models import (
-    CandidateReviewConflictError,
-    Source,
-    UnassignedSource,
-)
+from lightcurvedb.models import CandidateReviewConflictError, Source
 from lightcurvedb.models.exceptions import UnassignedSourceNotFoundException
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.review import (
@@ -28,47 +21,27 @@ from lightcurvedb.models.review import (
     CandidateReviewDecision,
     decision_metadata,
 )
-from lightcurvedb.storage.parquet.cutout import PandasCutoutStorage
-from lightcurvedb.storage.parquet.flux import PandasFluxMeasurementStorage
+from lightcurvedb.models.source import REVIEW_FIELDS
 from lightcurvedb.storage.parquet.observations import (
-    has_observations,
     move_pending,
     read_observations,
     write_observations,
 )
-from lightcurvedb.storage.parquet.source import StoredSource, source_row
+from lightcurvedb.storage.parquet.source import source_row, sources_from_frame
 from lightcurvedb.storage.parquet.table import read_frame, save_rows
+from lightcurvedb.storage.parquet.unassigned_flux import (
+    PandasUnassignedFluxMeasurementStorage,
+)
 from lightcurvedb.storage.prototype.unassigned_source import (
     ProvidesUnassignedSourceStorage,
 )
+from lightcurvedb.storage.review_queries import review_sources_in_cone
 
 
-def review_fields(source: UnassignedSource) -> dict:
-    """Encode a candidate's shared position and review columns."""
-    row = source.model_dump(mode="json", exclude={"source_id", "extra"})
-    row.update(
-        first_seen=source.first_seen,
-        last_seen=source.last_seen,
-        reviewed_at=source.reviewed_at,
-        candidate_extra=source.extra.model_dump_json() if source.extra else None,
-    )
-    if row["review_metadata"] is not None:
-        row["review_metadata"] = json.dumps(row["review_metadata"], allow_nan=False)
-    return row
-
-
-def candidates_from_frame(frame: pd.DataFrame) -> list[UnassignedSource]:
-    """Read the indexed source identity and its review metadata."""
-    candidates = []
-    for source_id, row in frame.to_dict("index").items():
-        row["extra"] = row["candidate_extra"]
-        for field in ("extra", "review_metadata"):
-            if row[field] is not None:
-                row[field] = json.loads(row[field])
-        candidates.append(
-            UnassignedSource.model_validate(row | {"source_id": source_id})
-        )
-    return candidates
+def review_fields(source: Source) -> dict:
+    """Encode the source's review fields."""
+    row = source_row(source)
+    return {field: row[field] for field in REVIEW_FIELDS}
 
 
 class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
@@ -80,26 +53,17 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         self,
         path: Path,
         *,
-        fluxes: PandasFluxMeasurementStorage,
-        cutouts: PandasCutoutStorage,
+        fluxes: PandasUnassignedFluxMeasurementStorage,
     ):
         self.path = path
-        self.observation_directories = (fluxes.base_path, cutouts.base_path)
+        self.fluxes = fluxes
+        self.observation_directories = (
+            fluxes.fluxes.base_path,
+            fluxes.cutouts.base_path,
+        )
 
     async def setup(self) -> None:
         """Candidate reviews use the file initialized by the source provider."""
-
-    async def create(self, source: UnassignedSource) -> UUID:
-        """
-        Create an unassigned source and return its ID.
-        """
-        row = source_row(
-            Source(source_id=source.source_id, name=None, ra=source.ra, dec=source.dec)
-        )
-        await save_rows(
-            self.path, [row | review_fields(source) | {"is_unassigned": True}]
-        )
-        return source.source_id
 
     async def review_frame(self, source_id: UUID) -> pd.DataFrame:
         """Read a source with a candidate review, including after a decision."""
@@ -114,21 +78,22 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
             )
         return frame
 
-    async def get(self, source_id: UUID) -> UnassignedSource:
+    async def get(self, source_id: UUID) -> Source:
         """
         Retrieve an unassigned source by ID.
         """
-        return candidates_from_frame(await self.review_frame(source_id))[0]
+        return sources_from_frame(await self.review_frame(source_id))[0]
 
-    async def replace(self, source: UnassignedSource) -> None:
-        """Replace one source row in the Parquet file."""
+    async def replace(self, source: Source) -> None:
+        """Replace the review fields on an existing candidate."""
+        if source.status is None:
+            raise ValueError("Replacing a review requires a review status")
+
         frame = await self.review_frame(source.source_id)
         row = frame.reset_index().to_dict("records")[0] | review_fields(source)
         await save_rows(self.path, [row], replace=True)
 
-    async def unmatched(
-        self, source_id: UUID, version: int | None = None
-    ) -> UnassignedSource:
+    async def unmatched(self, source_id: UUID, version: int | None = None) -> Source:
         """Load a candidate for review and check its expected version."""
         source = await self.get(source_id)
         if source.status != "unmatched":
@@ -183,7 +148,6 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         else:
             assignment = PhotometryAssignment.ASSIGNED
             row["name"] = command.novel_name or command.external_evidence.identifier
-            row["is_unassigned"] = False
 
         for directory in self.observation_directories:
             path = directory / f"{source.source_id}.parquet"
@@ -213,7 +177,7 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         self,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """
         Retrieve all unassigned sources, optionally filtered by status.
         """
@@ -221,7 +185,7 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         table = await read_frame(
             self.path, filters=state.is_valid() if status is None else state == status
         )
-        return candidates_from_frame(table.sort_values("last_seen", ascending=False))
+        return sources_from_frame(table.sort_values("last_seen", ascending=False))
 
     async def get_in_radius(
         self,
@@ -231,22 +195,15 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         radius_arcmin: float,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """Filter the Parquet source table with great-circle separations."""
-        centre = SkyCoord(ra=ra % 360.0 * u.deg, dec=dec * u.deg, frame="icrs")
-        matches = []
-        for source in await self.get_all(status=status):
-            coordinate = SkyCoord(
-                ra=source.ra % 360.0 * u.deg, dec=source.dec * u.deg, frame="icrs"
-            )
-            separation = float(centre.separation(coordinate).to_value(u.arcmin))
-            if separation <= radius_arcmin:
-                matches.append((separation, source))
-        return [source for _, source in sorted(matches, key=lambda match: match[0])]
+        return await review_sources_in_cone(
+            await self.get_all(status=status), self.fluxes, ra, dec, radius_arcmin
+        )
 
     async def delete(self, source_id: UUID) -> None:
         """
-        Delete an unassigned source by ID.
+        Clear the source's review history.
         """
         table = await read_frame(self.path)
         key = str(source_id)
@@ -255,19 +212,7 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
                 f"Unassigned source {source_id} not found"
             )
 
-        if table.at[key, "is_unassigned"]:
-            for directory in self.observation_directories:
-                if await has_observations(directory / f"{source_id}.parquet"):
-                    raise CandidateReviewConflictError(
-                        f"Candidate {source_id} still has observations"
-                    )
-            table = table.drop(key)
-        else:
-            for field in (
-                StoredSource.model_fields.keys()
-                - Source.model_fields.keys()
-                - {"is_unassigned"}
-            ):
-                table.at[key, field] = None
+        for field in REVIEW_FIELDS:
+            table.at[key, field] = None
 
         await to_thread(table.to_parquet, self.path)

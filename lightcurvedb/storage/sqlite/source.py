@@ -13,6 +13,7 @@ from lightcurvedb.models.exceptions import (
     InstrumentNotFoundException,
     SourceNotFoundException,
 )
+from lightcurvedb.models.source import REVIEW_FIELDS
 from lightcurvedb.models.source_catalog import (
     AstroqueryService,
     EphemerisPoint,
@@ -36,18 +37,16 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
     table = "sources"
     model = Source
     not_found = SourceNotFoundException
-    json_columns = ("extra", "properties")
+    json_columns = ("extra", "properties", "review_metadata")
     schema = SOURCE_CATALOG
 
     def parameters(self, model: BaseModel) -> dict[str, Any]:
         """Bind source columns and encode only the supplied nested metadata fields."""
-        values = model.model_dump(mode="json", exclude=set(self.json_columns))
-
-        for name in self.json_columns:
+        values = super().parameters(model)
+        for name in ("extra", "properties"):
             field = getattr(model, name)
-            values[name] = (
-                field.model_dump_json(exclude_unset=True) if field is not None else None
-            )
+            if field is not None:
+                values[name] = field.model_dump_json(exclude_unset=True)
 
         return values
 
@@ -71,27 +70,17 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
         return [source.source_id for source in sources]
 
     async def update(self, source: Source) -> None:
+        """Replace catalog fields and preserve the current review state."""
         async with self.connection.transaction():
-            await self.get(source.source_id)
-            self.update_row(source, "source_id")
+            self.update_row(
+                source, "source_id", columns=Source.model_fields.keys() - REVIEW_FIELDS
+            )
 
     async def get(self, source_id: UUID) -> Source:
-        return await self.one(source_id=source_id, is_unassigned=False)
-
-    async def get_by_socat_id(self, socat_id: UUID) -> Source:
-        """Look up a native identifier first, followed by its SOCat alias."""
-        rows = await self.select(
-            "WHERE NOT is_unassigned AND (socat_id = ? OR source_id = ?) "
-            "ORDER BY (source_id = ?) DESC LIMIT 1",
-            (str(socat_id),) * 3,
-        )
-        if not rows:
-            raise SourceNotFoundException(f"Source with SOCat ID {socat_id} not found")
-
-        return rows[0]
+        return await self.one(source_id=source_id)
 
     async def get_all(self) -> list[Source]:
-        return await self.select("WHERE NOT is_unassigned ORDER BY source_id")
+        return await self.select("ORDER BY source_id")
 
     async def get_in_bounds(
         self, ra_min: float, ra_max: float, dec_min: float, dec_max: float
@@ -99,29 +88,13 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
         """Select sources in inclusive signed RA and declination bounds, in degrees."""
         ra_operator = "OR" if ra_min > ra_max else "AND"
         return await self.select(
-            f"WHERE NOT is_unassigned AND (ra >= ? {ra_operator} ra <= ?) AND dec BETWEEN ? AND ? "
+            f"WHERE (ra >= ? {ra_operator} ra <= ?) AND dec BETWEEN ? AND ? "
             "ORDER BY source_id",
             (ra_min, ra_max, dec_min, dec_max),
         )
 
     async def delete(self, source_id: UUID) -> None:
-        async with self.connection.transaction() as db:
-            row = db.execute(
-                "SELECT status FROM sources WHERE source_id = ? AND NOT is_unassigned",
-                (str(source_id),),
-            ).fetchone()
-            if row is None:
-                raise SourceNotFoundException(f"Source {source_id} not found")
-
-            if row["status"] is None:
-                db.execute("DELETE FROM sources WHERE source_id = ?", (str(source_id),))
-            else:
-                db.execute(
-                    """UPDATE sources SET is_unassigned = TRUE, socat_id = NULL, name = NULL,
-                       flux_mjy = NULL, monitored = FALSE, pointing = FALSE, variable = FALSE,
-                       extra = NULL, properties = NULL WHERE source_id = ?""",
-                    (str(source_id),),
-                )
+        await self.remove(source_id=source_id)
 
     async def update_fixed(self, source_id: UUID, changes: dict[str, Any]) -> Source:
         """Patch a fixed source by its native ID."""
@@ -131,7 +104,7 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
                 raise CatalogNotFound(f"No fixed source with ID {source_id}")
 
             source = patched_record(sources[0], changes, "source_id")
-            self.update_row(source, "source_id")
+            await self.update(source)
 
             return source
 
@@ -173,7 +146,7 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
             return obj
 
     async def delete_sso(self, sso_id: UUID, missing_ok: bool = False) -> None:
-        """Delete the object and its ephemeris, preserving candidate positions."""
+        """Delete the object and its ephemeris, clearing linked source positions."""
         async with self.connection.transaction() as db:
             cur = db.execute(
                 "DELETE FROM solarsystem_objects WHERE sso_id=?", (str(sso_id),)
@@ -181,9 +154,8 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
 
             if cur.rowcount:
                 db.execute(
-                    "UPDATE sources SET ra=NULL, dec=NULL WHERE status IS NULL "
-                    "AND (source_id=:id OR socat_id=:id)",
-                    {"id": str(sso_id)},
+                    "UPDATE sources SET ra=NULL, dec=NULL WHERE source_id=?",
+                    (str(sso_id),),
                 )
             elif not missing_ok:
                 raise CatalogNotFound(f"No solar system object with ID {sso_id}")

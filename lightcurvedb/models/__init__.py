@@ -20,7 +20,6 @@ from .review import (
 from .source import CrossMatch, Source, SourceMetadata, SourceProperties
 from .statistics import SourceStatistics
 from .unassigned_flux import UnassignedFluxMeasurement, UnassignedMeasurementMetadata
-from .unassigned_source import UnassignedSource, UnassignedSourceMetadata
 
 __all__ = [
     "Instrument",
@@ -40,8 +39,6 @@ __all__ = [
     "UnassignedFluxMeasurementNotFoundException",
     "UnassignedFluxMeasurement",
     "UnassignedMeasurementMetadata",
-    "UnassignedSource",
-    "UnassignedSourceMetadata",
     "UnassignedSourceNotFoundException",
     "CandidateDecisionCommand",
     "CandidateMerge",
@@ -56,5 +53,4 @@ MODELS = [
     Source,
     Instrument,
     UnassignedFluxMeasurement,
-    UnassignedSource,
 ]

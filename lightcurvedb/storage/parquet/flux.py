@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC
 from io import BytesIO
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from uuid import UUID
 
 import pandas as pd
@@ -23,6 +26,7 @@ from lightcurvedb.storage.parquet.observations import (
     select_observations,
     write_observations,
 )
+from lightcurvedb.storage.parquet.table import read_frame, save_rows
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
 
 
@@ -93,7 +97,82 @@ class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
         bulk_insert_mode: Literal["unnest", "json", "csv"] | None = None,
     ) -> None:
         """Bulk insert assigned and candidate measurements."""
-        await append_observations(self.base_path, measurements)
+        source_path = self.base_path.with_name("sources.parquet")
+        detections = [
+            row
+            for row in measurements
+            if row.assignment
+            in (PhotometryAssignment.UNASSIGNED, PhotometryAssignment.NOISE)
+        ]
+        sources = {}
+        if detections and source_path.exists():
+            ids = {str(row.source_id) for row in detections}
+            frame = await read_frame(
+                source_path, filters=pc.field("source_id").isin(list(ids))
+            )
+            sources = frame.to_dict("index")
+
+        changed = set()
+        for measurement in detections:
+            key = str(measurement.source_id)
+            row = sources.get(key)
+            if (
+                row is None
+                or row["status"] not in (None, "unmatched", "noise")
+                or row["reviewed_by"] is not None
+                or row["reviewed_at"] is not None
+            ):
+                continue
+            time = measurement.time
+            if time.tzinfo is None:
+                time = time.replace(tzinfo=UTC)
+            if row["first_seen"] is None or time < row["first_seen"]:
+                row["first_seen"] = time
+            if row["last_seen"] is None or time > row["last_seen"]:
+                row["last_seen"] = time
+            if measurement.assignment == PhotometryAssignment.UNASSIGNED:
+                row["status"] = "unmatched"
+            row["status"] = row["status"] or "noise"
+            row["version"] = row["version"] or 1
+            changed.add(key)
+
+        if not changed:
+            await append_observations(self.base_path, measurements)
+            return
+
+        # Stage the review and flux files together so a failed write cannot
+        # leave a review for a detection that was never stored.
+        with TemporaryDirectory(dir=self.base_path) as temporary:
+            stage = Path(temporary)
+            fluxes = stage / "fluxes"
+            fluxes.mkdir()
+            names = {f"{row.source_id}.parquet" for row in measurements}
+            files = {self.base_path / name: fluxes / name for name in names}
+            files[source_path] = stage / source_path.name
+            for path, staged in files.items():
+                if path.exists():
+                    copyfile(path, staged)
+                    staged.with_suffix(".original").hardlink_to(path)
+            await append_observations(fluxes, measurements)
+            await save_rows(
+                files[source_path],
+                [sources[key] | {"source_id": key} for key in changed],
+                replace=True,
+            )
+
+            committed = []
+            try:
+                for path, staged in files.items():
+                    staged.replace(path)
+                    committed.append(path)
+            except OSError:
+                for path in committed:
+                    original = files[path].with_suffix(".original")
+                    if original.exists():
+                        original.replace(path)
+                    else:
+                        path.unlink()
+                raise
 
     async def ingest_dataframe(
         self,

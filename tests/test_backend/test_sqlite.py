@@ -14,7 +14,6 @@ from lightcurvedb.models import (
     Instrument,
     Source,
     UnassignedFluxMeasurement,
-    UnassignedSource,
 )
 from lightcurvedb.models.mapcat import DepthOneMap
 
@@ -127,9 +126,7 @@ async def test_source_search_at_longitude_boundary_and_poles(tmp_path):
 async def test_failed_promotion_rolls_back_across_reopen(tmp_path):
     settings = Settings(backend_type="sqlite", sqlite_path=tmp_path / "review.db")
     now = datetime.now(UTC)
-    candidate = UnassignedSource(
-        source_id=uuid4(), ra=1, dec=2, first_seen=now, last_seen=now
-    )
+    candidate = Source(ra=1, dec=2)
     measurement = UnassignedFluxMeasurement(
         source_id=candidate.source_id,
         measurement_id=uuid4(),
@@ -153,8 +150,9 @@ async def test_failed_promotion_rolls_back_across_reopen(tmp_path):
                 details={},
             )
         )
-        await db.unassigned_sources.create(candidate)
+        await db.sources.create(candidate)
         await db.unassigned_fluxes.create(measurement)
+        original = await db.sources.get(candidate.source_id)
         db.sources.connection.execute(
             """CREATE TRIGGER reject_decision BEFORE UPDATE OF status ON sources
                BEGIN SELECT RAISE(ABORT, 'review interrupted'); END"""
@@ -171,7 +169,7 @@ async def test_failed_promotion_rolls_back_across_reopen(tmp_path):
                 )
             )
     async with settings.backend as db:
-        assert await db.sources.get_all() == []
-        assert await db.unassigned_sources.get(candidate.source_id) == candidate
+        assert await db.sources.get_all() == [original]
+        assert await db.unassigned_sources.get(candidate.source_id) == original
         assert await db.unassigned_fluxes.get(measurement.measurement_id) == measurement
         assert await db.fluxes.observed_source_ids() == []

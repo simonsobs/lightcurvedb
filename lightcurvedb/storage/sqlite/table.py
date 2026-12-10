@@ -1,7 +1,7 @@
 """Bind LightcurveDB models to SQLite columns and read them back."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -49,9 +49,12 @@ class SQLiteTable:
             (self.parameters(record) for record in records),
         )
 
-    def update_row(self, record: BaseModel, key: str) -> None:
+    def update_row(
+        self, record: BaseModel, key: str, *, columns: Collection[str] | None = None
+    ) -> None:
         values = self.parameters(record)
-        fields = ", ".join(f"{name} = :{name}" for name in values if name != key)
+        names = values.keys() if columns is None else columns
+        fields = ", ".join(f"{name} = :{name}" for name in names if name != key)
         cursor = self.connection.execute(
             f"UPDATE {self.table} SET {fields} WHERE {key} = :{key}", values
         )

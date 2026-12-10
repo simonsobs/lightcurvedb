@@ -3,7 +3,6 @@
 SOURCE_CATALOG = """
 CREATE TABLE IF NOT EXISTS sources (
     source_id TEXT PRIMARY KEY NOT NULL,
-    socat_id TEXT,
     name TEXT,
     ra REAL,
     dec REAL,
@@ -13,12 +12,9 @@ CREATE TABLE IF NOT EXISTS sources (
     variable BOOLEAN NOT NULL DEFAULT FALSE,
     extra TEXT,
     properties TEXT,
-    is_unassigned BOOLEAN NOT NULL DEFAULT FALSE,
     status TEXT CHECK (status IN ('unmatched', 'merged', 'external_match', 'novel', 'noise')),
     first_seen TEXT, last_seen TEXT, version INTEGER CHECK (version > 0),
-    reviewed_by TEXT, reviewed_at TEXT, review_metadata TEXT, candidate_extra TEXT,
-    UNIQUE (socat_id),
-    CHECK (status IS NULL OR (ra IS NOT NULL AND dec IS NOT NULL)),
+    reviewed_by TEXT, reviewed_at TEXT, review_metadata TEXT,
     CHECK (ra BETWEEN -180 AND 180),
     CHECK (dec BETWEEN -90 AND 90)
 );

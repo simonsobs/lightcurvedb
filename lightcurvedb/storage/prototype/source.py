@@ -34,12 +34,6 @@ class ProvidesSourceStorage(Protocol):
         """
         ...
 
-    async def get_by_socat_id(self, socat_id: UUID) -> Source:
-        """
-        Retrieve source details by SoCat ID.
-        """
-        ...
-
     async def get_all(self) -> list[Source]:
         """
         Retrieve all sources.

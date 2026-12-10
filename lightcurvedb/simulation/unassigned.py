@@ -16,10 +16,10 @@ from uuid_extensions import uuid7
 
 from lightcurvedb.models import (
     Instrument,
+    Source,
+    SourceMetadata,
     UnassignedFluxMeasurement,
     UnassignedMeasurementMetadata,
-    UnassignedSource,
-    UnassignedSourceMetadata,
 )
 from lightcurvedb.storage.prototype.backend import Backend
 
@@ -126,7 +126,7 @@ def build_unassigned_source_fixtures(
     measurements_per_source: int,
     source_count: int = len(_REQUIRED_SCENARIOS),
     seed: int = 20260722,
-) -> tuple[list[UnassignedSource], list[UnassignedFluxMeasurement]]:
+) -> tuple[list[Source], list[UnassignedFluxMeasurement]]:
     """Build reproducible unassigned-source and measurement fixtures.
 
     At least six sources are required so every review scenario is represented:
@@ -155,20 +155,22 @@ def build_unassigned_source_fixtures(
         *_additional_scenarios(source_count - len(_REQUIRED_SCENARIOS), seed),
     ]
     rng = random.Random(seed)
-    sources: list[UnassignedSource] = []
+    sources: list[Source] = []
     measurements: list[UnassignedFluxMeasurement] = []
 
     for scenario in scenarios:
         source_id = uuid7()
         last_seen = start_time + (measurements_per_source - 1) * cadence
         sources.append(
-            UnassignedSource(
+            Source(
                 source_id=source_id,
                 ra=scenario.ra,
                 dec=scenario.dec,
                 first_seen=start_time,
                 last_seen=last_seen,
-                extra=UnassignedSourceMetadata(
+                status="unmatched",
+                version=1,
+                extra=SourceMetadata(
                     flags=scenario.flags,
                     simulation_scenario=scenario.name,
                     reference_name=scenario.reference_name,
@@ -237,8 +239,7 @@ async def create_unassigned_source_fixtures(
         seed=seed,
     )
 
-    for source in sources:
-        await backend.unassigned_sources.create(source)
+    await backend.sources.create_batch(sources)
     for measurement in measurements:
         await backend.unassigned_fluxes.create(measurement)
 

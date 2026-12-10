@@ -12,9 +12,8 @@ from lightcurvedb.models import (
     Cutout,
     PhotometryAssignment,
     Source,
+    SourceMetadata,
     UnassignedFluxMeasurement,
-    UnassignedSource,
-    UnassignedSourceMetadata,
 )
 from lightcurvedb.models.exceptions import (
     CatalogConflict,
@@ -31,14 +30,8 @@ from lightcurvedb.models.review import (
 
 
 async def _create_candidate(backend, *, source_id, now, instrument):
-    source = UnassignedSource(
-        source_id=source_id,
-        ra=12.5,
-        dec=-34.5,
-        first_seen=now,
-        last_seen=now,
-    )
-    await backend.unassigned_sources.create(source)
+    source = Source(source_id=source_id, ra=12.5, dec=-34.5)
+    await backend.sources.create(source)
     measurement = UnassignedFluxMeasurement(
         measurement_id=uuid4(),
         source_id=source_id,
@@ -69,7 +62,7 @@ async def _create_candidate(backend, *, source_id, now, instrument):
             flag_overrides=1,
         )
     )
-    return source, measurement
+    return await backend.unassigned_sources.get(source_id), measurement
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -195,10 +188,12 @@ async def test_terminal_decisions_materialize_directly_and_retain_metadata(backe
     assert reviewed_source.review_metadata is None
     catalog_source = await backend.sources.get(accepted.source_id)
     assert catalog_source.name == "CrossMatcher test source"
+    await backend.sources.update(catalog_source)
+    assert await backend.unassigned_sources.get(accepted.source_id) == reviewed_source
 
-    await backend.sources.delete(accepted.source_id)
-    with pytest.raises(SourceNotFoundException):
-        await backend.sources.get(accepted.source_id)
+    with pytest.raises((CatalogConflict, sqlite3.IntegrityError, ForeignKeyViolation)):
+        await backend.sources.delete(accepted.source_id)
+    assert await backend.sources.get(accepted.source_id) == catalog_source
     assert await backend.unassigned_sources.get(accepted.source_id) == reviewed_source
     catalog_measurement = await backend.fluxes.get(measurement.measurement_id)
     assert catalog_measurement.source_id == accepted.source_id
@@ -233,26 +228,39 @@ async def test_terminal_decisions_materialize_directly_and_retain_metadata(backe
     await backend.unassigned_fluxes.delete(measurement.measurement_id)
     with pytest.raises(UnassignedFluxMeasurementNotFoundException):
         await backend.unassigned_fluxes.get(measurement.measurement_id)
+    await backend.sources.delete(accepted.source_id)
+    with pytest.raises(SourceNotFoundException):
+        await backend.sources.get(accepted.source_id)
 
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_terminal_decision_allows_an_empty_candidate(backend):
     now = datetime.now(UTC)
-    source = UnassignedSource(
+    source = Source(
         source_id=uuid4(),
         ra=12.5,
         dec=-34.5,
         first_seen=now,
         last_seen=now,
-        extra=UnassignedSourceMetadata(reference_name="blind search"),
+        status="unmatched",
+        version=1,
+        extra=SourceMetadata(reference_name="blind search"),
     )
-    await backend.unassigned_sources.create(source)
+    await backend.sources.create(source)
     catalog = Source(source_id=source.source_id, ra=source.ra, dec=source.dec)
     with pytest.raises((CatalogConflict, sqlite3.IntegrityError, UniqueViolation)):
         await backend.sources.create(catalog)
-    with pytest.raises(SourceNotFoundException):
-        await backend.sources.get(source.source_id)
-    assert await backend.sources.fixed_sources(source_id=source.source_id) == []
+    identity = await backend.sources.get(source.source_id)
+    assert identity in await backend.sources.get_all()
+    assert identity in await backend.sources.get_in_bounds(12, 13, -35, -34)
+    assert await backend.sources.fixed_sources(source_id=source.source_id) == [identity]
+    updated = await backend.sources.update_fixed(
+        source.source_id, {"monitored": True, "ra": 13.5}
+    )
+    assert await backend.sources.get(source.source_id) == updated
+    review = await backend.unassigned_sources.get(source.source_id)
+    assert review == updated
+    assert review.ra == 13.5
 
     evidence = ExternalMatchEvidence(identifier="J0050−3430", queried_at=now)
     decision = await backend.unassigned_sources.decide(
@@ -269,15 +277,16 @@ async def test_terminal_decision_allows_an_empty_candidate(backend):
     (catalog,) = await backend.sources.fixed_sources(source_id=source.source_id)
     assert catalog.name == evidence.identifier
     review = await backend.unassigned_sources.get(source.source_id)
-    assert review.status == "external_match" and review.extra == source.extra
+    assert review.status == "external_match"
+    assert review.extra == source.extra
     assert review.review_metadata == {
         "external_evidence": evidence.model_dump(mode="json")
     }
 
     await backend.sources.delete(source_id=decision.source_id)
     assert await backend.sources.fixed_sources(source_id=source.source_id) == []
-    assert await backend.unassigned_sources.get(source.source_id) == review
-    await backend.unassigned_sources.delete(source.source_id)
+    with pytest.raises(UnassignedSourceNotFoundException):
+        await backend.unassigned_sources.get(source.source_id)
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -353,7 +362,7 @@ async def test_deleting_candidate_history_keeps_promoted_flux_and_cutout(backend
     assert noise.measurement_id == noise_cutout.measurement_id == followup_id
     assert noise.assignment == noise_cutout.assignment == PhotometryAssignment.NOISE
     with pytest.raises((CatalogConflict, sqlite3.IntegrityError, UniqueViolation)):
-        await backend.unassigned_sources.create(candidate)
+        await backend.sources.create(candidate)
     await backend.cutouts.delete(flux.measurement_id)
     await backend.fluxes.delete(catalog_measurement.measurement_id)
     await backend.fluxes.delete(flux.measurement_id)

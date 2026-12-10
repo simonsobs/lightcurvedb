@@ -8,6 +8,7 @@ from uuid import UUID
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
+from lightcurvedb.storage.postgres.schema import FLUX_REVIEW_TRIGGER
 from lightcurvedb.storage.timescale.schema import FLUX_INDEXES, FLUX_MEASUREMENTS_TABLE
 
 
@@ -17,7 +18,9 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
     """
 
     async def setup(self) -> None:
-        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
+        await self.setup_schema(
+            FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES, FLUX_REVIEW_TRIGGER
+        )
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """

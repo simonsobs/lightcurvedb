@@ -41,9 +41,7 @@ async def sqlite_backend(
             cutouts=SQLiteCutoutStorage(connection),
             lightcurves=PandasLightcurves(fluxes),
             analysis=PandasAnalysis(fluxes),
-            unassigned_sources=SQLiteUnassignedSourceStorage(
-                connection, candidate_fluxes
-            ),
+            unassigned_sources=SQLiteUnassignedSourceStorage(sources, candidate_fluxes),
             unassigned_fluxes=candidate_fluxes,
         )
         if initialize:

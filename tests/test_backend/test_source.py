@@ -24,9 +24,9 @@ async def test_read_source(backend, setup_test_data):
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_read_all_sources(backend):
+async def test_read_all_sources(backend, setup_test_data):
     all_sources = await backend.sources.get_all()
-    assert len(all_sources) == 64
+    assert set(setup_test_data) <= {source.source_id for source in all_sources}
 
 
 @pytest.mark.asyncio(loop_scope="session")

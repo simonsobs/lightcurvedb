@@ -20,6 +20,10 @@ from lightcurvedb.models.flags import (
     REVIEW_ASSIGNMENTS,
     PhotometryAssignment,
 )
+from lightcurvedb.storage.review_queries import (
+    DETECTION_ASSIGNMENTS,
+    UPDATE_REVIEW_FROM_FLUX,
+)
 from lightcurvedb.storage.sqlite.table import SQLiteTable
 
 CATALOG_OBSERVATIONS = f"assignment IN {tuple(map(int, CATALOG_ASSIGNMENTS))}"
@@ -39,7 +43,7 @@ class SQLiteFluxStorage(SQLiteObservationStorage):
     model = FluxMeasurement
     not_found = FluxMeasurementNotFoundException
     json_columns = ("extra",)
-    schema = """
+    schema = f"""
         CREATE TABLE IF NOT EXISTS flux_measurements (
             measurement_id TEXT PRIMARY KEY NOT NULL,
             frequency INTEGER NOT NULL, module TEXT NOT NULL,
@@ -55,6 +59,11 @@ class SQLiteFluxStorage(SQLiteObservationStorage):
             FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
         );
         CREATE INDEX IF NOT EXISTS idx_flux_source_time ON flux_measurements(source_id, time);
+        CREATE TRIGGER IF NOT EXISTS record_flux_for_review AFTER INSERT ON flux_measurements
+        WHEN NEW.assignment IN {DETECTION_ASSIGNMENTS}
+        BEGIN
+            {UPDATE_REVIEW_FROM_FLUX}
+        END;
     """
 
     async def create(self, measurement: FluxMeasurement) -> UUID:

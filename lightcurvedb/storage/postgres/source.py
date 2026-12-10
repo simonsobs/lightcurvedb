@@ -30,20 +30,25 @@ from lightcurvedb.storage.source_queries import (
 
 INSERT_SOURCE = """
     INSERT INTO sources (
-        source_id, socat_id, name, ra, dec, variable, extra,
-        flux_mjy, monitored, pointing, properties
+        source_id, name, ra, dec, variable, extra,
+        flux_mjy, monitored, pointing, properties,
+        first_seen, last_seen, status, version, reviewed_by, reviewed_at,
+        review_metadata
     ) VALUES (
-        %(source_id)s, %(socat_id)s, %(name)s, %(ra)s, %(dec)s, %(variable)s,
-        %(extra)s, %(flux_mjy)s, %(monitored)s, %(pointing)s, %(properties)s
+        %(source_id)s, %(name)s, %(ra)s, %(dec)s, %(variable)s,
+        %(extra)s, %(flux_mjy)s, %(monitored)s, %(pointing)s, %(properties)s,
+        %(first_seen)s, %(last_seen)s,
+        %(status)s, %(version)s, %(reviewed_by)s, %(reviewed_at)s,
+        %(review_metadata)s
     )
 """
 
 UPDATE_SOURCE = """
-    UPDATE sources SET socat_id = %(socat_id)s, name = %(name)s,
+    UPDATE sources SET name = %(name)s,
         ra = %(ra)s, dec = %(dec)s, variable = %(variable)s, extra = %(extra)s,
         flux_mjy = %(flux_mjy)s, monitored = %(monitored)s,
         pointing = %(pointing)s, properties = %(properties)s
-    WHERE source_id = %(source_id)s AND NOT is_unassigned
+    WHERE source_id = %(source_id)s
 """
 
 
@@ -58,6 +63,9 @@ def source_parameters(source: Source) -> dict[str, Any]:
             if metadata is not None
             else None
         )
+
+    if source.review_metadata is not None:
+        params["review_metadata"] = Jsonb(source.review_metadata)
 
     return params
 
@@ -116,7 +124,7 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         query = """
             SELECT *
             FROM sources
-            WHERE source_id = %(source_id)s AND NOT is_unassigned
+            WHERE source_id = %(source_id)s
         """
 
         with self.tracer.start_as_current_span("get_source") as span:
@@ -131,37 +139,11 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
 
                 return row
 
-    async def get_by_socat_id(self, socat_id: UUID) -> Source:
-        """Find a source by native ID or SOCat alias, preferring the native ID."""
-        query = """
-            SELECT *
-            FROM sources
-            WHERE (socat_id = %(socat_id)s OR source_id = %(socat_id)s)
-              AND NOT is_unassigned
-            ORDER BY (source_id = %(socat_id)s) DESC
-            LIMIT 1
-        """
-
-        with self.tracer.start_as_current_span("get_source_by_socat_id") as span:
-            span.set_attribute("source.socat_id", str(socat_id))
-
-            async with self.cursor(row_factory=class_row(Source)) as cur:
-                await cur.execute(query, {"socat_id": socat_id})
-                row = await cur.fetchone()
-
-                if not row:
-                    raise SourceNotFoundException(
-                        f"Source with SOcat ID {socat_id} not found"
-                    )
-
-                return row
-
     async def get_all(self) -> list[Source]:
         """Get all sources."""
         query = """
             SELECT *
             FROM sources
-            WHERE NOT is_unassigned
             ORDER BY source_id
         """
 
@@ -185,35 +167,12 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         with self.tracer.start_as_current_span("delete_source") as span:
             span.set_attribute("source.source_id", str(source_id))
 
-            if not await self.delete_catalog_source(source_id):
-                raise SourceNotFoundException(f"Source {source_id} not found")
-
-    async def delete_catalog_source(
-        self, source_id: UUID, *, fixed_only: bool = False
-    ) -> bool:
-        """Remove the catalog entry while preserving an existing candidate review."""
-        selection = FIXED_SOURCE_FILTER if fixed_only else "NOT is_unassigned"
-        async with self.cursor() as cur, cur.connection.transaction():
-            await cur.execute(
-                f"SELECT status FROM sources WHERE source_id = %s AND {selection} FOR UPDATE",
-                (source_id,),
-            )
-            row = await cur.fetchone()
-            if row is None:
-                return False
-            if row[0] is None:
+            async with self.cursor() as cur:
                 await cur.execute(
                     "DELETE FROM sources WHERE source_id = %s", (source_id,)
                 )
-            else:
-                await cur.execute(
-                    """UPDATE sources SET is_unassigned = TRUE, name = NULL, socat_id = NULL,
-                           flux_mjy = NULL, monitored = FALSE, pointing = FALSE, variable = FALSE,
-                           extra = NULL, properties = NULL
-                       WHERE source_id = %s""",
-                    (source_id,),
-                )
-            return True
+                if not cur.rowcount:
+                    raise SourceNotFoundException(f"Source {source_id} not found")
 
     async def get_in_bounds(
         self, ra_min: float, ra_max: float, dec_min: float, dec_max: float
@@ -229,7 +188,6 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
                    OR (%(ra_min)s > %(ra_max)s AND
                        (ra >= %(ra_min)s OR ra <= %(ra_max)s)))
               AND dec BETWEEN %(dec_min)s AND %(dec_max)s
-              AND NOT is_unassigned
         """
 
         with self.tracer.start_as_current_span("get_sources_in_bounds") as span:
@@ -270,9 +228,13 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
 
     async def delete_fixed(self, source_id: UUID, missing_ok: bool = False) -> None:
         """Delete a fixed source, optionally ignoring a missing record."""
-        removed = await self.delete_catalog_source(source_id, fixed_only=True)
-        if not removed and not missing_ok:
-            raise CatalogNotFound(f"No fixed source with ID {source_id}")
+        async with self.cursor() as cur:
+            await cur.execute(
+                f"DELETE FROM sources WHERE source_id = %s AND {FIXED_SOURCE_FILTER}",
+                (source_id,),
+            )
+            if not cur.rowcount and not missing_ok:
+                raise CatalogNotFound(f"No fixed source with ID {source_id}")
 
     async def create_sso(self, obj: SolarSystemObject) -> SolarSystemObject:
         """Register a solar system object under its native ID."""
@@ -319,9 +281,8 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
 
             if cur.rowcount:
                 await cur.execute(
-                    """UPDATE sources SET ra=NULL, dec=NULL
-                       WHERE (source_id=%s OR socat_id=%s) AND status IS NULL""",
-                    (sso_id, sso_id),
+                    "UPDATE sources SET ra=NULL, dec=NULL WHERE source_id=%s",
+                    (sso_id,),
                 )
             elif not missing_ok:
                 raise CatalogNotFound(f"No solar system object with ID {sso_id}")

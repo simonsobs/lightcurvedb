@@ -16,7 +16,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from lightcurvedb.models.exceptions import CatalogNotFound
-from lightcurvedb.models.source import Source, signed_ra
+from lightcurvedb.models.source import REVIEW_FIELDS, Source, signed_ra
 from lightcurvedb.models.source_catalog import (
     AstroqueryService,
     EphemerisPoint,
@@ -25,9 +25,9 @@ from lightcurvedb.models.source_catalog import (
 )
 
 FIXED_SOURCE_FILTER = """
-    NOT is_unassigned AND ra IS NOT NULL AND dec IS NOT NULL AND NOT EXISTS (
+    ra IS NOT NULL AND dec IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM solarsystem_objects
-        WHERE sso_id = sources.source_id OR sso_id = sources.socat_id
+        WHERE sso_id = sources.source_id
     )
 """
 
@@ -35,7 +35,7 @@ FIXED_SOURCE_FILTER = """
 def source_record(row: Mapping[str, Any]) -> Source:
     """Read a source row, decoding JSON metadata and properties stored as text."""
     values = dict(row)
-    for name in ("extra", "properties"):
+    for name in ("extra", "properties", "review_metadata"):
         if isinstance(values[name], str):
             values[name] = json.loads(values[name])
 
@@ -86,10 +86,11 @@ def patched_record(record: BaseModel, changes: dict[str, Any], key: str) -> Base
     if key in changes or not changes.keys() <= type(record).model_fields.keys():
         raise ValueError("Only non-key fields of the source record can be updated")
 
-    if isinstance(record, Source) and any(
-        name in changes and changes[name] is None for name in ("ra", "dec")
-    ):
-        raise ValueError("A fixed source requires both sky coordinates")
+    if isinstance(record, Source):
+        if REVIEW_FIELDS.intersection(changes):
+            raise ValueError("A catalog patch can change only catalog fields")
+        if any(name in changes and changes[name] is None for name in ("ra", "dec")):
+            raise ValueError("A fixed source requires both sky coordinates")
 
     return type(record).model_validate(record.model_dump(exclude_unset=True) | changes)
 
@@ -182,8 +183,8 @@ class SourceQueries(ABC):
         """
         Select fixed sources in source ID order.
 
-        A fixed catalog source has both coordinates and neither its native ID nor its
-        SOCat alias identifies a registered solar system object.
+        A fixed catalog source has both coordinates and its source ID does
+        not identify a registered solar system object.
 
         Parameters
         ----------

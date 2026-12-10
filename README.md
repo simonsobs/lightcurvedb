@@ -97,12 +97,33 @@ lightcurvedb-ephemeral --backend parquet --number 0 --unassigned-number 6 \
 
 ### Candidate sources, measurements and cutouts
 
-Create a candidate with `backend.unassigned_sources.create`. Candidates and
-catalog sources share one `source_id` namespace. To record a detection awaiting
-review, use its source UUID and `assignment=1` on the flux and cutout. Give both
-the same `measurement_id`. All observation writers preserve the supplied
-assignment. The default is `0` for `FluxMeasurement` and `Cutout` and `1` for
-`UnassignedFluxMeasurement`.
+Create each source with its ordinary catalog fields. Blind searches and SOCat
+use the same identity for creation, lookup, editing and deletion.
+
+```python
+await backend.sources.create(Source(source_id=source_id, ra=ra, dec=dec))
+```
+
+The same `Source` can carry an existing review. SOCat and LightcurveDB use
+its `source_id` for lookup and its `ra` and `dec` for position. Use `extra`
+for source metadata, including cross-matches, flags and reference names. Each flux
+measurement retains its own measured position and observation metadata.
+Review cone searches use the source position when both coordinates are
+present. For sources without a fixed position they search the review
+measurements and return each source once, ordered by its closest detection.
+The observation span (`first_seen`, `last_seen`), `status`, `version`,
+`reviewed_by`, `reviewed_at` and `review_metadata` travel with the source.
+Catalog edits preserve the current review. Catalog and review queries both
+return the complete `Source` with the same field names.
+
+To record a detection awaiting review, use its source UUID and `assignment=1`
+on the flux and cutout. Give both the same `measurement_id`. The first
+pending or noise flux starts the review record. Further detections extend
+its span while the review is open. A pending flux makes a machine-noise
+source eligible for review. After a human decision, later fluxes keep
+their supplied assignment and the recorded decision and span stay intact.
+The default assignment is `0` for `FluxMeasurement` and `Cutout` and
+`1` for `UnassignedFluxMeasurement`.
 
 `assignment` is a signed 64-bit integer on each flux measurement and cutout.
 Python callers can use `PhotometryAssignment` from `lightcurvedb.models`.
@@ -124,10 +145,9 @@ A noise decision changes them from `1` to `3`. Measurement IDs, cutout pixels
 and both quality masks survive either decision. Quality filtering also applies
 when computing binned lightcurves.
 
-A noise detection can reference a catalog source. When a source has both a
-catalog entry and a review record, removing either one preserves its fluxes,
-cutouts and their assignment codes. The source row itself can be deleted once
-no flux or cutout references its UUID.
+A noise detection can reference any source. Clearing a review leaves the
+source, its fluxes and its cutouts in place. Deleting the source requires that
+no flux or cutout reference its UUID.
 
 Deleting an accepted flux from the catalog returns it to `1` in review history.
 Delete its catalog cutout first if one is attached. Removing an accepted

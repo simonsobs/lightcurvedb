@@ -2,10 +2,11 @@
 Source information
 """
 
+from datetime import datetime
+from typing import Any, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from pydantic import Field as PydanticField
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from uuid_extensions import uuid7
 
 
@@ -25,8 +26,11 @@ class SourceMetadata(BaseModel):
     """
 
     model_config = ConfigDict(extra="allow")
-    cross_matches: list[CrossMatch] = PydanticField(default_factory=list)
-    socat_id: UUID | None = None
+    cross_matches: list[CrossMatch] = Field(default_factory=list)
+    flags: list[str] = Field(default_factory=list)
+    simulation_scenario: str | None = None
+    reference_name: str | None = None
+    simulation_seed: int | None = None
 
 
 class SourceProperties(BaseModel):
@@ -40,6 +44,22 @@ class SourceProperties(BaseModel):
     median_flux: dict[str, float] = Field(default_factory=dict)
 
 
+ReviewStatus = Literal["unmatched", "merged", "external_match", "novel", "noise"]
+
+
+REVIEW_FIELDS = frozenset(
+    {
+        "first_seen",
+        "last_seen",
+        "status",
+        "version",
+        "reviewed_by",
+        "reviewed_at",
+        "review_metadata",
+    }
+)
+
+
 def signed_ra(ra: float) -> float:
     """Convert signed or unsigned ICRS right ascension to [-180, 180) degrees."""
     if not -180 <= ra <= 360:
@@ -49,18 +69,19 @@ def signed_ra(ra: float) -> float:
 
 class Source(BaseModel):
     """
-    Source identity shared by the fixed catalog and its observations.
+    A catalog source, including its candidate review when present.
 
-    `source_id` is the SO identifier. `socat_id` is an optional external
-    catalog alias. For fixed sources, `ra` and `dec` give the ICRS position
+    `source_id` is the UUID shared by SOCat and LightcurveDB.
+    For fixed sources, `ra` and `dec` give the ICRS position
     in degrees. Right ascension is normalized to [-180, 180) and declination
     lies in [-90, 90]. `flux_mjy` is the optional catalog flux density in mJy.
     `monitored` marks a target for monitoring and `pointing` marks a
-    pointing calibrator. Both flags default to false.
+    pointing calibrator. Both flags default to false. Each flux measurement
+    stores its observed position independently of the source.
     """
 
+    model_config = ConfigDict(extra="forbid")
     source_id: UUID = Field(default_factory=uuid7)
-    socat_id: UUID | None = None
     name: str | None = "No Name"
     ra: float | None
     dec: float | None = Field(ge=-90, le=90)
@@ -70,8 +91,25 @@ class Source(BaseModel):
     variable: bool = False
     extra: SourceMetadata | None = None
     properties: SourceProperties | None = None
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    status: ReviewStatus | None = None
+    version: int | None = Field(default=None, ge=1)
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
+    review_metadata: dict[str, Any] | None = None
 
     @field_validator("ra")
     @classmethod
     def normalize_ra(cls, value: float | None) -> float | None:
         return signed_ra(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def complete_review(self) -> Self:
+        """Require enough information to read back an attached review."""
+        if any(getattr(self, field) is not None for field in REVIEW_FIELDS):
+            if None in (self.first_seen, self.last_seen, self.status, self.version):
+                raise ValueError(
+                    "A review requires first_seen, last_seen, status and version"
+                )
+        return self

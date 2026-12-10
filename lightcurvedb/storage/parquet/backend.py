@@ -32,8 +32,7 @@ async def generate_pandas_backend(
     unassigned_fluxes = PandasUnassignedFluxMeasurementStorage(fluxes, cutouts)
     unassigned_sources = PandasUnassignedSourceStorage(
         sources.path,
-        fluxes=fluxes,
-        cutouts=cutouts,
+        fluxes=unassigned_fluxes,
     )
 
     backend = Backend(

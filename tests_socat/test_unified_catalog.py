@@ -63,7 +63,7 @@ async def test_shared_source_catalog(backend_type, tmp_path):
     assert updated.extra == registered.extra
     assert updated.properties == registered.properties
     async with settings.backend as backend:
-        fixed = await backend.sources.get_by_socat_id(registered.source_id)
+        fixed = await backend.sources.get(registered.source_id)
         assert (fixed.ra, fixed.flux_mjy, fixed.pointing) == (-1.0, 0.0, True)
         assert [source.source_id for source in await source_read_all(backend)] == [
             registered.source_id

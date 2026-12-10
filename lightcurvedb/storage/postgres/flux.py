@@ -25,6 +25,7 @@ from lightcurvedb.storage.postgres.schema import (
     CATALOG_OBSERVATIONS,
     FLUX_INDEXES,
     FLUX_MEASUREMENTS_TABLE,
+    FLUX_REVIEW_TRIGGER,
     REVIEW_OBSERVATIONS,
 )
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
@@ -53,7 +54,9 @@ class PostgresFluxMeasurementStorage(
     """
 
     async def setup(self) -> None:
-        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
+        await self.setup_schema(
+            FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES, FLUX_REVIEW_TRIGGER
+        )
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """

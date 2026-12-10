@@ -7,11 +7,14 @@ from lightcurvedb.models.flags import (
     REVIEW_ASSIGNMENTS,
     PhotometryAssignment,
 )
+from lightcurvedb.storage.review_queries import (
+    DETECTION_ASSIGNMENTS,
+    UPDATE_REVIEW_FROM_FLUX,
+)
 
 SOURCES_TABLE = """
 CREATE TABLE IF NOT EXISTS sources (
     source_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    socat_id UUID UNIQUE,
     name TEXT,
     ra DOUBLE PRECISION CHECK (ra IS NULL OR (ra >= -180 AND ra <= 180)),
     dec DOUBLE PRECISION CHECK (dec IS NULL OR (dec >= -90 AND dec <= 90)),
@@ -21,20 +24,16 @@ CREATE TABLE IF NOT EXISTS sources (
     variable BOOLEAN NOT NULL DEFAULT FALSE,
     extra JSONB,
     properties JSONB,
-    is_unassigned BOOLEAN NOT NULL DEFAULT FALSE,
     first_seen TIMESTAMPTZ,
     last_seen TIMESTAMPTZ,
     status TEXT CHECK (status IN ('unmatched', 'merged', 'external_match', 'novel', 'noise')),
     version INTEGER CHECK (version > 0),
     reviewed_by TEXT,
     reviewed_at TIMESTAMPTZ,
-    review_metadata JSONB,
-    candidate_extra JSONB,
-    CHECK (status IS NULL OR (ra IS NOT NULL AND dec IS NOT NULL))
+    review_metadata JSONB
 );
 
 CREATE INDEX IF NOT EXISTS idx_sources_name ON sources (name);
-CREATE INDEX IF NOT EXISTS idx_sources_socat_id ON sources (socat_id);
 CREATE INDEX IF NOT EXISTS idx_sources_position ON sources (ra, dec) WHERE ra IS NOT NULL AND dec IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sources_review_status ON sources (status, last_seen DESC) WHERE status IS NOT NULL;
 """
@@ -83,6 +82,19 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
 )
+"""
+
+FLUX_REVIEW_TRIGGER = f"""
+CREATE OR REPLACE FUNCTION record_flux_for_review() RETURNS trigger AS $$
+BEGIN
+    {UPDATE_REVIEW_FROM_FLUX}
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER record_flux_for_review AFTER INSERT ON flux_measurements
+FOR EACH ROW WHEN (NEW.assignment IN {DETECTION_ASSIGNMENTS})
+EXECUTE FUNCTION record_flux_for_review();
 """
 
 FLUX_INDEXES = """

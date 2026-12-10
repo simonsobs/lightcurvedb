@@ -8,7 +8,7 @@ from uuid import UUID
 
 from psycopg.rows import class_row, dict_row
 
-from lightcurvedb.models import CandidateReviewConflictError, UnassignedSource
+from lightcurvedb.models import CandidateReviewConflictError, Source
 from lightcurvedb.models.exceptions import UnassignedSourceNotFoundException
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.review import (
@@ -19,11 +19,13 @@ from lightcurvedb.models.review import (
     decision_metadata,
 )
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
-from lightcurvedb.storage.postgres.schema import SOURCES_TABLE
+from lightcurvedb.storage.postgres.schema import REVIEW_OBSERVATIONS, SOURCES_TABLE
+from lightcurvedb.storage.postgres.source import source_parameters
 from lightcurvedb.storage.postgres.unassigned_flux import move_candidate_observations
 from lightcurvedb.storage.prototype.unassigned_source import (
     ProvidesUnassignedSourceStorage,
 )
+from lightcurvedb.storage.review_queries import validate_review_cone
 
 
 class PostgresUnassignedSourceStorage(
@@ -36,55 +38,18 @@ class PostgresUnassignedSourceStorage(
     async def setup(self) -> None:
         await self.setup_schema(SOURCES_TABLE)
 
-    async def create(self, source: UnassignedSource) -> UUID:
-        """
-        Create an unassigned source.
-        """
-        query = """
-            INSERT INTO sources (
-                source_id, ra, dec, first_seen, last_seen, status, version, candidate_extra,
-                is_unassigned, reviewed_by, reviewed_at, review_metadata
-            )
-            VALUES (
-                %(source_id)s, %(ra)s, %(dec)s, %(first_seen)s, %(last_seen)s,
-                %(status)s, %(version)s, %(extra)s, TRUE, %(reviewed_by)s, %(reviewed_at)s,
-                %(review_metadata)s
-            )
-            RETURNING source_id
-        """
-
-        with self.tracer.start_as_current_span("create_unassigned_source") as span:
-            span.set_attribute("unassigned_source.source_id", str(source.source_id))
-
-            params = source.model_dump()
-            if params["extra"] is not None:
-                params["extra"] = json.dumps(params["extra"])
-            if params["review_metadata"] is not None:
-                params["review_metadata"] = json.dumps(params["review_metadata"])
-
-            async with self.cursor() as cur:
-                await cur.execute(query, params)
-                row = await cur.fetchone()
-
-            if row is None:
-                raise ValueError("INSERT RETURNING source_id returned no row")
-            return row[0]
-
-    async def get(self, source_id: UUID) -> UnassignedSource:
+    async def get(self, source_id: UUID) -> Source:
         """
         Retrieve an unassigned source by ID.
         """
         query = """
-            SELECT source_id, ra, dec, first_seen, last_seen, status, version,
-                   reviewed_by, reviewed_at, review_metadata, candidate_extra AS extra
-            FROM sources
-            WHERE source_id = %(source_id)s AND status IS NOT NULL
+            SELECT * FROM sources WHERE source_id = %(source_id)s AND status IS NOT NULL
         """
 
         with self.tracer.start_as_current_span("get_unassigned_source") as span:
             span.set_attribute("unassigned_source.source_id", str(source_id))
 
-            async with self.cursor(row_factory=class_row(UnassignedSource)) as cur:
+            async with self.cursor(row_factory=class_row(Source)) as cur:
                 await cur.execute(query, {"source_id": source_id})
                 row = await cur.fetchone()
 
@@ -94,34 +59,25 @@ class PostgresUnassignedSourceStorage(
                 )
             return row
 
-    async def replace(self, source: UnassignedSource) -> None:
-        """
-        Replace an unassigned source record.
-        """
+    async def replace(self, source: Source) -> None:
+        """Replace the review fields on an existing candidate."""
+        if source.status is None:
+            raise ValueError("Replacing a review requires a review status")
 
         query = """
             UPDATE sources
-            SET ra = %(ra)s, dec = %(dec)s, first_seen = %(first_seen)s,
-                last_seen = %(last_seen)s, status = %(status)s,
+            SET first_seen = %(first_seen)s, last_seen = %(last_seen)s, status = %(status)s,
                 version = %(version)s, reviewed_by = %(reviewed_by)s,
                 reviewed_at = %(reviewed_at)s,
-                review_metadata = %(review_metadata)s::jsonb, candidate_extra = %(extra)s
+                review_metadata = %(review_metadata)s
             WHERE source_id = %(source_id)s AND status IS NOT NULL
         """
 
         with self.tracer.start_as_current_span("replace_unassigned_source") as span:
             span.set_attribute("unassigned_source.source_id", str(source.source_id))
 
-            params = source.model_dump()
-
-            if params["extra"] is not None:
-                params["extra"] = json.dumps(params["extra"])
-
-            if params["review_metadata"] is not None:
-                params["review_metadata"] = json.dumps(params["review_metadata"])
-
             async with self.cursor() as cur:
-                await cur.execute(query, params)
+                await cur.execute(query, source_parameters(source))
                 if cur.rowcount == 0:
                     raise UnassignedSourceNotFoundException(
                         f"Unassigned source {source.source_id} not found"
@@ -250,7 +206,6 @@ class PostgresUnassignedSourceStorage(
         update_source_query = """
             UPDATE sources
             SET status = %(outcome)s, version = version + 1,
-                is_unassigned = is_unassigned AND %(outcome)s = 'noise',
                 name = COALESCE(%(name)s, name),
                 reviewed_by = %(reviewer)s, reviewed_at = CURRENT_TIMESTAMP,
                 review_metadata = %(review_metadata)s::jsonb
@@ -331,14 +286,12 @@ class PostgresUnassignedSourceStorage(
         self,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """
         Retrieve all unassigned sources, optionally filtered by status.
         """
         query = """
-            SELECT source_id, ra, dec, first_seen, last_seen, status, version,
-                   reviewed_by, reviewed_at, review_metadata, candidate_extra AS extra
-            FROM sources WHERE status IS NOT NULL
+            SELECT * FROM sources WHERE status IS NOT NULL
         """
         params = {}
         if status is not None:
@@ -347,7 +300,7 @@ class PostgresUnassignedSourceStorage(
         query += " ORDER BY last_seen DESC, source_id"
 
         with self.tracer.start_as_current_span("get_all_unassigned_sources"):
-            async with self.cursor(row_factory=class_row(UnassignedSource)) as cur:
+            async with self.cursor(row_factory=class_row(Source)) as cur:
                 await cur.execute(query, params)
                 return await cur.fetchall()
 
@@ -359,65 +312,58 @@ class PostgresUnassignedSourceStorage(
         radius_arcmin: float,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """Retrieve sources in an ICRS great-circle cone ordered by separation."""
-        query = """
-            WITH positioned_sources AS (
-                SELECT
-                    source_id, ra, dec, first_seen, last_seen, status, version,
-                    reviewed_by, reviewed_at, review_metadata, candidate_extra AS extra,
-                    degrees(2 * asin(least(1.0, sqrt(
-                        power(sin(radians((dec - %(dec)s) / 2)), 2)
-                        + cos(radians(%(dec)s)) * cos(radians(dec))
-                        * power(sin(radians((ra - %(ra)s) / 2)), 2)
-                    )))) * 60.0 AS separation_arcmin
-                FROM sources WHERE status IS NOT NULL
+        validate_review_cone(ra, dec, radius_arcmin)
+        query = f"""
+            WITH reviewed AS (
+                SELECT * FROM sources WHERE status IS NOT NULL
+                    AND (%(status)s::text IS NULL OR status = %(status)s)
+            ), positions AS (
+                SELECT source_id, ra, dec FROM reviewed
+                WHERE ra IS NOT NULL AND dec IS NOT NULL
+                UNION ALL
+                SELECT flux.source_id, flux.ra, flux.dec FROM reviewed
+                JOIN flux_measurements AS flux USING (source_id)
+                WHERE (reviewed.ra IS NULL OR reviewed.dec IS NULL) AND {REVIEW_OBSERVATIONS}
+            ), distances AS (
+                SELECT source_id, min(degrees(2 * asin(least(1.0, sqrt(
+                    power(sin(radians((dec - %(dec)s) / 2)), 2)
+                    + cos(radians(%(dec)s)) * cos(radians(dec))
+                    * power(sin(radians((ra - %(ra)s) / 2)), 2)
+                )))) * 60.0) AS separation_arcmin
+                FROM positions GROUP BY source_id
             )
-            SELECT source_id, ra, dec, first_seen, last_seen, status, version,
-                   reviewed_by, reviewed_at, review_metadata, extra
-            FROM positioned_sources
+            SELECT reviewed.* FROM reviewed JOIN distances USING (source_id)
             WHERE separation_arcmin <= %(radius_arcmin)s
+            ORDER BY separation_arcmin, source_id
         """
         params = {
             "ra": ra % 360.0,
             "dec": dec,
             "radius_arcmin": radius_arcmin,
+            "status": status,
         }
-        if status is not None:
-            query += " AND status = %(status)s"
-            params["status"] = status
-        query += " ORDER BY separation_arcmin, source_id"
 
         with self.tracer.start_as_current_span("get_unassigned_sources_in_radius"):
-            async with self.cursor(row_factory=class_row(UnassignedSource)) as cur:
+            async with self.cursor(row_factory=class_row(Source)) as cur:
                 await cur.execute(query, params)
                 return await cur.fetchall()
 
     async def delete(self, source_id: UUID) -> None:
         """
-        Delete an unassigned source by ID.
+        Clear the source's review history.
         """
         with self.tracer.start_as_current_span("delete_unassigned_source") as span:
             span.set_attribute("unassigned_source.source_id", str(source_id))
-            async with self.cursor() as cur, cur.connection.transaction():
+            async with self.cursor() as cur:
                 await cur.execute(
-                    "SELECT is_unassigned FROM sources WHERE source_id = %s AND status IS NOT NULL FOR UPDATE",
+                    """UPDATE sources SET status = NULL, version = NULL, first_seen = NULL, last_seen = NULL,
+                           reviewed_by = NULL, reviewed_at = NULL, review_metadata = NULL
+                       WHERE source_id = %s AND status IS NOT NULL""",
                     (source_id,),
                 )
-                row = await cur.fetchone()
-                if row is None:
+                if not cur.rowcount:
                     raise UnassignedSourceNotFoundException(
                         f"Unassigned source {source_id} not found"
                     )
-                if row[0]:
-                    await cur.execute(
-                        "DELETE FROM sources WHERE source_id = %s", (source_id,)
-                    )
-                    return
-
-                await cur.execute(
-                    """UPDATE sources SET status = NULL, version = NULL, first_seen = NULL, last_seen = NULL,
-                           reviewed_by = NULL, reviewed_at = NULL, review_metadata = NULL, candidate_extra = NULL
-                       WHERE source_id = %s""",
-                    (source_id,),
-                )

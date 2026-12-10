@@ -8,10 +8,10 @@ from uuid import uuid4
 import pytest
 
 from lightcurvedb.models import (
+    Source,
+    SourceMetadata,
     UnassignedFluxMeasurement,
     UnassignedMeasurementMetadata,
-    UnassignedSource,
-    UnassignedSourceMetadata,
 )
 
 
@@ -25,13 +25,15 @@ def setup_test_data():
 
 def test_unassigned_source_and_measurement_models():
     now = datetime.now(timezone.utc)
-    source = UnassignedSource(
+    source = Source(
         source_id=uuid4(),
         ra=1.0,
         dec=-1.0,
         first_seen=now,
         last_seen=now,
-        extra=UnassignedSourceMetadata(flags=["blind_search"]),
+        status="unmatched",
+        version=1,
+        extra=SourceMetadata(flags=["blind_search"]),
     )
 
     measurement = UnassignedFluxMeasurement(
@@ -51,3 +53,15 @@ def test_unassigned_source_and_measurement_models():
 
     assert source.status == "unmatched"
     assert measurement.extra.map_id == "map-1"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"candidate_ra": 2.0, "candidate_dec": 3.0},
+        {"extra": {"flags": ["A"]}, "candidate_extra": {"flags": ["B"]}},
+    ],
+)
+def test_duplicate_source_fields_are_rejected(fields):
+    with pytest.raises(ValueError):
+        Source(ra=1, dec=-1, **fields)

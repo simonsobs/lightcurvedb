@@ -1,7 +1,7 @@
 from typing import Literal, Protocol
 from uuid import UUID
 
-from lightcurvedb.models import UnassignedSource
+from lightcurvedb.models import Source
 from lightcurvedb.models.review import (
     CandidateDecisionCommand,
     CandidateMerge,
@@ -16,21 +16,18 @@ class ProvidesUnassignedSourceStorage(Protocol):
         Set up the unassigned source storage system.
         """
 
-    async def create(self, source: UnassignedSource) -> UUID:
-        """
-        Create an unassigned source and return its ID.
-        """
-        ...
-
-    async def get(self, source_id: UUID) -> UnassignedSource:
+    async def get(self, source_id: UUID) -> Source:
         """
         Retrieve an unassigned source by ID.
         """
         ...
 
-    async def replace(self, source: UnassignedSource) -> None:
+    async def replace(self, source: Source) -> None:
         """
-        Replace one unassigned source record.
+        Replace the review fields on an existing candidate.
+
+        A source without a review status raises ValueError. Use delete to clear
+        the review.
         """
         ...
 
@@ -52,7 +49,7 @@ class ProvidesUnassignedSourceStorage(Protocol):
         self,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """
         Retrieve all unassigned sources, optionally filtered by status.
         """
@@ -66,12 +63,12 @@ class ProvidesUnassignedSourceStorage(Protocol):
         radius_arcmin: float,
         status: Literal["unmatched", "merged", "external_match", "novel", "noise"]
         | None = None,
-    ) -> list[UnassignedSource]:
+    ) -> list[Source]:
         """Retrieve sources within an ICRS great-circle radius."""
         ...
 
     async def delete(self, source_id: UUID) -> None:
         """
-        Delete an unassigned source by ID.
+        Clear a source's review history while preserving its identity and observations.
         """
         ...

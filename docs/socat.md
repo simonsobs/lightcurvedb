@@ -21,9 +21,9 @@ Reading `sources.parquet` with pandas gives a frame indexed by the string
 
 ## Query fixed and moving sources
 
-SOCat and LightcurveDB use the same UUID for each fixed source. Source
-lookups accept an external `socat_id` alias. The native source UUID takes
-precedence if it coincides with another row's alias.
+SOCat and LightcurveDB use the same `source_id` UUID for each fixed source
+and its observations. A moving object's observations use its `sso_id` as
+their `source_id`.
 Fixed-source right ascension is stored in `[-180, 180)` degrees. Ephemeris
 points use `[0, 360)` degrees. Both use ICRS declination in `[-90, 90]` degrees.
 Native ephemeris records require a timezone-aware time and store it in UTC.

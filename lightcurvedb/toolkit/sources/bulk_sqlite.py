@@ -142,10 +142,7 @@ def load_fixed_sources(
     monitored = flux_mJy >= monitored_flux_threshold_mJy
     pointing = flux_mJy >= pointing_flux_threshold_mJy
 
-    existing = {
-        name
-        for (name,) in conn.execute("SELECT name FROM sources WHERE NOT is_unassigned")
-    }
+    existing = {name for (name,) in conn.execute("SELECT name FROM sources")}
     rows = [
         (
             str(uuid7.create()),
@@ -386,9 +383,7 @@ def build(
         if fits_path is not None:
             n_new = load_fixed_sources(conn, fits_path)
             print(f"Loaded {n_new} new fixed sources ({time.time() - t0:.1f}s elapsed)")
-        (n_fixed,) = conn.execute(
-            "SELECT COUNT(*) FROM sources WHERE NOT is_unassigned"
-        ).fetchone()
+        (n_fixed,) = conn.execute("SELECT COUNT(*) FROM sources").fetchone()
 
         sso_ids = load_solar_system_objects(conn, designations)
         print(
