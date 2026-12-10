@@ -41,7 +41,6 @@ class CandidateDecisionCommand(BaseModel):
     def validate_outcome(self) -> "CandidateDecisionCommand":
         if self.queue_historical_extraction and self.outcome != "novel":
             raise ValueError("Historical extraction requires a novel source decision")
-
         if self.outcome == "external_match":
             if self.external_evidence is None:
                 raise ValueError("External matches require catalogue evidence")
@@ -64,7 +63,7 @@ class CandidateDecisionCommand(BaseModel):
 
 class CandidateReviewDecision(BaseModel):
     """
-    The completed terminal decision.
+    The completed decision for the original source.
     """
 
     source_id: UUID
@@ -94,25 +93,11 @@ class CandidateMerge(BaseModel):
     target_source_id: UUID
 
 
-def decision_metadata(
-    command: CandidateDecisionCommand,
-    *,
-    canonical_source_id: UUID | None,
-    historical_extraction_id: UUID | None = None,
-) -> dict[str, Any]:
+def decision_metadata(command: CandidateDecisionCommand) -> dict[str, Any] | None:
     """
-    Serialize the accepted-decision context stored with an unassigned source.
+    Serialize the catalog evidence retained with an external match.
     """
-    metadata: dict[str, Any] = {}
+    if command.external_evidence is None:
+        return None
 
-    if canonical_source_id is not None:
-        metadata["canonical_source_id"] = str(canonical_source_id)
-    if historical_extraction_id is not None:
-        metadata["historical_extraction_id"] = str(historical_extraction_id)
-
-    if command.external_evidence is not None:
-        metadata["external_evidence"] = command.external_evidence.model_dump(
-            mode="json"
-        )
-
-    return metadata
+    return {"external_evidence": command.external_evidence.model_dump(mode="json")}

@@ -12,11 +12,14 @@ from uuid import UUID
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pydantic
+from psycopg import AsyncCursor
+from psycopg.errors import ForeignKeyViolation
 from psycopg.rows import class_row, tuple_row
 from uuid_extensions import uuid7
 
 from lightcurvedb.config import settings
 from lightcurvedb.models.cutout import Cutout
+from lightcurvedb.models.flags import CATALOG_ASSIGNMENTS, PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement, MapPhotometryKey
 from lightcurvedb.storage.postgres.cutout import INSERT_CUTOUT
 from lightcurvedb.storage.postgres.map_photometry import (
@@ -26,12 +29,28 @@ from lightcurvedb.storage.postgres.map_photometry import (
 )
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
 from lightcurvedb.storage.postgres.schema import (
+    CATALOG_OBSERVATIONS,
     FLUX_INDEXES,
     FLUX_MAP_PROVENANCE_COLUMNS,
     FLUX_MAP_PROVENANCE_UNIQUE_INDEX,
     FLUX_MEASUREMENTS_TABLE,
+    REVIEW_OBSERVATIONS,
 )
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
+
+
+async def lock_candidate_flux(
+    cur: AsyncCursor, measurement_id: UUID
+) -> tuple[UUID, int, int | None] | None:
+    """Lock the candidate detection and read its flux and optional cutout assignment."""
+    await cur.execute(
+        f"""SELECT flux.source_id, flux.assignment, cutouts.assignment
+           FROM flux_measurements AS flux LEFT JOIN cutouts USING (measurement_id)
+           WHERE flux.measurement_id = %s AND flux.{REVIEW_OBSERVATIONS}
+           FOR UPDATE OF flux""",
+        (measurement_id,),
+    )
+    return await cur.fetchone()
 
 
 class PostgresFluxMeasurementStorage(
@@ -62,12 +81,13 @@ class PostgresFluxMeasurementStorage(
             INSERT INTO flux_measurements (
                 measurement_id, frequency, module, source_id, time, ra, dec,
                 ra_uncertainty, dec_uncertainty,
-                flux, flux_err, extra, flags, flag_overrides
+                flux, flux_err, extra, flags, flag_overrides, assignment
             )
             VALUES (
                 %(measurement_id)s, %(frequency)s, %(module)s, %(source_id)s, %(time)s,
                 %(ra)s, %(dec)s, %(ra_uncertainty)s, %(dec_uncertainty)s,
-                %(flux)s, %(flux_err)s, %(extra)s, %(flags)s, %(flag_overrides)s
+                %(flux)s, %(flux_err)s, %(extra)s, %(flags)s, %(flag_overrides)s,
+                %(assignment)s
             )
             RETURNING measurement_id 
         """
@@ -116,6 +136,7 @@ class PostgresFluxMeasurementStorage(
                         "time": measurement.time,
                         "frequency": measurement.frequency,
                         "module": measurement.module,
+                        "assignment": measurement.assignment,
                     },
                 )
         return measurement.measurement_id
@@ -176,7 +197,8 @@ class PostgresFluxMeasurementStorage(
         query = """
             INSERT INTO flux_measurements (
                 measurement_id, frequency, module, source_id, time, ra, dec,
-                ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides
+                ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides,
+                assignment
             )
             SELECT
                 x.measurement_id,
@@ -192,7 +214,8 @@ class PostgresFluxMeasurementStorage(
                 x.flux_err,
                 x.extra,
                 x.flags,
-                x.flag_overrides
+                x.flag_overrides,
+                x.assignment
             FROM jsonb_to_recordset(%(payload)s::jsonb) AS x(
                 measurement_id uuid,
                 frequency integer,
@@ -207,7 +230,8 @@ class PostgresFluxMeasurementStorage(
                 flux_err real,
                 extra jsonb,
                 flags bigint,
-                flag_overrides bigint
+                flag_overrides bigint,
+                assignment bigint
             )
         """
 
@@ -230,7 +254,7 @@ class PostgresFluxMeasurementStorage(
         async with self.cursor() as cur:
             async with cur.copy(f"""
                 COPY flux_measurements (
-                    {", ".join(data[0].model_dump().keys())}
+                    {", ".join(FluxMeasurement.model_fields)}
                 )
                 FROM STDIN WITH (FORMAT CSV)
                 """) as copy:
@@ -241,7 +265,8 @@ class PostgresFluxMeasurementStorage(
                     copy_buffer = StringIO()
                     writer = csv.writer(copy_buffer)
                     for row in data:
-                        writer.writerow(row.model_dump_sub_as_json().values())
+                        data_row = row.model_dump_sub_as_json()
+                        writer.writerow(data_row.values())
                     span.set_attribute("flux.payload_size_bytes", copy_buffer.tell())
                     copy_buffer.seek(0)
 
@@ -251,7 +276,8 @@ class PostgresFluxMeasurementStorage(
         query = """
             INSERT INTO flux_measurements (
                 measurement_id, frequency, module, source_id, time, ra,
-                dec, ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides
+                dec, ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides,
+                assignment
             ) SELECT * FROM UNNEST(
                 %(measurement_id)s::uuid[],
                 %(frequency)s::integer[],
@@ -266,7 +292,8 @@ class PostgresFluxMeasurementStorage(
                 %(flux_err)s::real[],
                 %(extra)s::jsonb[],
                 %(flags)s::bigint[],
-                %(flag_overrides)s::bigint[]
+                %(flag_overrides)s::bigint[],
+                %(assignment)s::bigint[]
             )
         """
 
@@ -296,6 +323,14 @@ class PostgresFluxMeasurementStorage(
             span.set_attribute("flux.num_measurements", len(table))
             if table.num_rows == 0:
                 return
+
+            if "assignment" in table.column_names:
+                # A fractional input must not be rounded to a different review decision.
+                table = table.set_column(
+                    table.schema.get_field_index("assignment"),
+                    "assignment",
+                    table["assignment"].cast(pa.int64()),
+                )
 
             if "measurement_id" not in table.column_names:
                 table = table.append_column("measurement_id", pa.nulls(len(table)))
@@ -383,10 +418,10 @@ class PostgresFluxMeasurementStorage(
         """
         Get a flux measurement by ID.
         """
-        query = """
+        query = f"""
             SELECT *
             FROM flux_measurements
-            WHERE measurement_id = %(measurement_id)s
+            WHERE measurement_id = %(measurement_id)s AND {CATALOG_OBSERVATIONS}
         """
 
         with self.tracer.start_as_current_span("get_flux_measurement") as span:
@@ -408,10 +443,10 @@ class PostgresFluxMeasurementStorage(
         """
         Retrieve all flux measurements for a given source.
         """
-        query = """
+        query = f"""
             SELECT *
             FROM flux_measurements
-            WHERE source_id = %(source_id)s
+            WHERE source_id = %(source_id)s AND {CATALOG_OBSERVATIONS}
         """
 
         with self.tracer.start_as_current_span(
@@ -424,14 +459,38 @@ class PostgresFluxMeasurementStorage(
                 return rows
 
     async def delete(self, measurement_id: UUID) -> None:
-        """
-        Delete a flux measurement by ID.
-        """
-        query = (
-            "DELETE FROM flux_measurements WHERE measurement_id = %(measurement_id)s"
-        )
-
+        """Remove catalog photometry, retaining the original candidate detection."""
         with self.tracer.start_as_current_span("delete_flux_measurement") as span:
             span.set_attribute("flux.measurement_id", str(measurement_id))
-            async with self.cursor() as cur:
-                await cur.execute(query, {"measurement_id": measurement_id})
+            async with self.connect() as conn, conn.transaction(), conn.cursor() as cur:
+                observation = await lock_candidate_flux(cur, measurement_id)
+                if observation is None:
+                    await cur.execute(
+                        """DELETE FROM flux_measurements
+                           WHERE measurement_id = %s AND assignment IN (%s, %s)""",
+                        (
+                            measurement_id,
+                            PhotometryAssignment.FORCED,
+                            PhotometryAssignment.DETACHED,
+                        ),
+                    )
+                    return
+
+                source_id, assignment, cutout_assignment = observation
+                if assignment != PhotometryAssignment.ASSIGNED:
+                    return
+                if cutout_assignment in CATALOG_ASSIGNMENTS:
+                    raise ForeignKeyViolation(
+                        f"Cutout still references measurement {measurement_id}"
+                    )
+
+                await cur.execute(
+                    """UPDATE flux_measurements SET assignment = %s
+                       WHERE measurement_id = %s AND source_id = %s AND assignment = %s""",
+                    (
+                        PhotometryAssignment.UNASSIGNED,
+                        measurement_id,
+                        source_id,
+                        PhotometryAssignment.ASSIGNED,
+                    ),
+                )

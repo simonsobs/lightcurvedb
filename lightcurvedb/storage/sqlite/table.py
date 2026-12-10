@@ -58,11 +58,13 @@ class SQLiteTable:
         if not cursor.rowcount:
             raise self.not_found(f"{self.table}: {values[key]} not found")
 
-    async def select(self, clause: str = "", values: tuple = ()) -> list[Any]:
+    async def select(
+        self, clause: str = "", values: tuple = (), *, relation: str | None = None
+    ) -> list[Any]:
         """Read rows as instances of the model registered by the concrete provider."""
         async with self.connection.transaction(write=False):
             rows = self.connection.execute(
-                f"SELECT * FROM {self.table} {clause}", values
+                f"SELECT * FROM {relation or self.table} {clause}", values
             ).fetchall()
         result = []
         for row in rows:
@@ -73,10 +75,10 @@ class SQLiteTable:
             result.append(self.model.model_validate(data))
         return result
 
-    async def one(self, **key: UUID | str | int) -> Any:
+    async def one(self, *, relation: str | None = None, **key: UUID | str | int) -> Any:
         predicate = " AND ".join(f"{name} = ?" for name in key)
         values = tuple(str(v) if isinstance(v, UUID) else v for v in key.values())
-        rows = await self.select(f"WHERE {predicate}", values)
+        rows = await self.select(f"WHERE {predicate}", values, relation=relation)
         if not rows:
             raise self.not_found(f"{self.table}: {key} not found")
         return rows[0]

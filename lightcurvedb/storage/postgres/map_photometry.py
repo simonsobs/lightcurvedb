@@ -14,12 +14,12 @@ INSERT_MAP_MEASUREMENT = """
     INSERT INTO flux_measurements (
         measurement_id, frequency, module, source_id, time, ra, dec,
         ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides,
-        map_id, map_type, mapcat_catalog, photometry_product
+        assignment, map_id, map_type, mapcat_catalog, photometry_product
     ) VALUES (
         %(measurement_id)s, %(frequency)s, %(module)s, %(source_id)s, %(time)s,
         %(ra)s, %(dec)s, %(ra_uncertainty)s, %(dec_uncertainty)s,
         %(flux)s, %(flux_err)s, %(extra)s, %(flags)s, %(flag_overrides)s,
-        %(map_id)s, %(map_type)s, %(mapcat_catalog)s, %(photometry_product)s
+        %(assignment)s, %(map_id)s, %(map_type)s, %(mapcat_catalog)s, %(photometry_product)s
     )
 """
 

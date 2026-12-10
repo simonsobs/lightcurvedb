@@ -61,7 +61,5 @@ class Backend:
         await self.cutouts.setup()
         await self.lightcurves.setup()
         await self.analysis.setup()
-        await self.unassigned_sources.setup()
-        await self.unassigned_fluxes.setup()
         if self.historical_extractions is not None:
             await self.historical_extractions.setup()

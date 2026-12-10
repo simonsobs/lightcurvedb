@@ -8,6 +8,7 @@ from .exceptions import (
     UnassignedFluxMeasurementNotFoundException,
     UnassignedSourceNotFoundException,
 )
+from .flags import PhotometryAssignment
 from .flux import FluxMeasurement, MeasurementMetadata
 from .historical_extraction import HistoricalExtractionRun
 from .instrument import Instrument
@@ -33,6 +34,7 @@ __all__ = [
     "HistoricalExtractionRun",
     "HistoricalExtractionUnavailableError",
     "MeasurementMetadata",
+    "PhotometryAssignment",
     "Source",
     "SourceMetadata",
     "SourceNotFoundException",

@@ -126,6 +126,7 @@ class PandasLightcurves(ProvidesLightcurves):
             extra=filtered.extra,
             flags=filtered["flags"].tolist(),
             flag_overrides=filtered["flag_overrides"].tolist(),
+            assignment=filtered["assignment"].tolist(),
         )
 
     async def get_frequency_lightcurve(
@@ -167,6 +168,7 @@ class PandasLightcurves(ProvidesLightcurves):
             extra=filtered.extra,
             flags=filtered["flags"].tolist(),
             flag_overrides=filtered["flag_overrides"].tolist(),
+            assignment=filtered["assignment"].tolist(),
         )
 
     async def get_binned_instrument_lightcurve(

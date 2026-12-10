@@ -17,7 +17,12 @@ from pydantic import ValidationError
 
 from lightcurvedb.cli.setup import setup_database
 from lightcurvedb.config import Settings
-from lightcurvedb.models.exceptions import CatalogConflict, CatalogNotFound
+from lightcurvedb.models import Cutout
+from lightcurvedb.models.exceptions import (
+    CandidateReviewConflictError,
+    CatalogConflict,
+    CatalogNotFound,
+)
 from lightcurvedb.models.mapcat import (
     AtomicMap,
     AtomicMapCoadd,
@@ -34,12 +39,14 @@ from lightcurvedb.models.pointing import (
     PolynomialCoefficients,
     PolynomialPointingModel,
 )
+from lightcurvedb.models.review import CandidateDecisionCommand
 from lightcurvedb.models.source import Source, SourceProperties
 from lightcurvedb.models.source_catalog import (
     AstroqueryService,
     EphemerisPoint,
     SolarSystemObject,
 )
+from lightcurvedb.models.unassigned_source import UnassignedSource
 from lightcurvedb.storage.parquet.maps import PandasMapStorage
 from lightcurvedb.storage.parquet.source import PandasSourceStorage
 
@@ -92,6 +99,45 @@ async def test_parquet_nullable_flux_and_metadata(tmp_path):
     assert (await sources.get(measured.source_id)).properties is None
 
 
+async def test_parquet_unclassified_cutouts_keep_their_source(tmp_path):
+    now = datetime.now(UTC)
+    catalog = Source(ra=1, dec=2)
+    candidate = UnassignedSource(
+        source_id=uuid4(), ra=1, dec=2, first_seen=now, last_seen=now
+    )
+    settings = Settings(backend_type="parquet", parquet_base_path=tmp_path)
+    async with settings.backend as backend:
+        await backend.sources.create(catalog)
+        await backend.unassigned_sources.create(candidate)
+        for source_id, code in [
+            (catalog.source_id, 65536),
+            (candidate.source_id, -65534),
+        ]:
+            cutout = Cutout(
+                measurement_id=uuid4(),
+                source_id=source_id,
+                assignment=code,
+                frequency=90,
+                module="i1",
+                time=now,
+                data=[[1.0]],
+                units="mJy",
+            )
+            await backend.cutouts.create(cutout)
+            stored = pd.read_parquet(tmp_path / "cutouts" / f"{source_id}.parquet")
+            assert stored.at[str(cutout.measurement_id), "assignment"] == code
+            for unassigned in [False, True]:
+                cutouts = await backend.cutouts.retrieve_cutouts_for_source(
+                    source_id, unassigned=unassigned
+                )
+                assert cutouts == []
+
+        with pytest.raises(CatalogConflict):
+            await backend.sources.delete(catalog.source_id)
+        with pytest.raises(CandidateReviewConflictError):
+            await backend.unassigned_sources.delete(candidate.source_id)
+
+
 async def test_parquet_solar_system_observation_identities(tmp_path):
     sources = PandasSourceStorage(tmp_path / "sources.parquet")
     await sources.setup()
@@ -113,6 +159,38 @@ async def test_parquet_solar_system_observation_identities(tmp_path):
         target = await sources.get(source.source_id)
         assert target == source.model_copy(update={"ra": None, "dec": None})
     assert await sources.get(unrelated.source_id) == unrelated
+
+
+async def test_delete_sso_preserves_candidate_coordinates(backend):
+    sources = backend.sources
+    obj = await sources.create_sso(SolarSystemObject(name="Ceres"))
+    now = datetime.now(UTC)
+    candidate = UnassignedSource(
+        source_id=obj.sso_id, ra=34, dec=7, first_seen=now, last_seen=now
+    )
+    await backend.unassigned_sources.create(candidate)
+    await backend.unassigned_sources.decide(
+        CandidateDecisionCommand(
+            source_id=candidate.source_id,
+            outcome="novel",
+            novel_name="Reviewed target",
+            expected_version=1,
+            reviewer="test-reviewer",
+        )
+    )
+    alias = Source(socat_id=obj.sso_id, ra=12, dec=-6)
+    await sources.create(alias)
+
+    await sources.delete_sso(obj.sso_id)
+
+    review = await backend.unassigned_sources.get(candidate.source_id)
+    assert (review.ra, review.dec) == (candidate.ra, candidate.dec)
+    target = await sources.get(alias.source_id)
+    assert (target.ra, target.dec) == (None, None)
+
+    await sources.delete(alias.source_id)
+    await backend.unassigned_sources.delete(candidate.source_id)
+    await sources.delete(candidate.source_id)
 
 
 async def test_parquet_invalid_source_leaves_stored_targets_intact(tmp_path):

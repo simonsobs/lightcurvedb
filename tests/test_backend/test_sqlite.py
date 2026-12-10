@@ -1,4 +1,4 @@
-"""SQLite transactions spanning candidate and canonical observation tables."""
+"""SQLite transactions spanning observation and catalog operations."""
 
 import asyncio
 import sqlite3
@@ -11,7 +11,6 @@ from lightcurvedb.client.source import source_read_in_radius
 from lightcurvedb.config import Settings
 from lightcurvedb.models import (
     CandidateDecisionCommand,
-    FluxMeasurement,
     Instrument,
     Source,
     UnassignedFluxMeasurement,
@@ -128,12 +127,11 @@ async def test_source_search_at_longitude_boundary_and_poles(tmp_path):
 async def test_failed_promotion_rolls_back_across_reopen(tmp_path):
     settings = Settings(backend_type="sqlite", sqlite_path=tmp_path / "review.db")
     now = datetime.now(UTC)
-    source = Source(ra=1, dec=2)
     candidate = UnassignedSource(
         source_id=uuid4(), ra=1, dec=2, first_seen=now, last_seen=now
     )
-    measurement = FluxMeasurement(
-        source_id=source.source_id,
+    measurement = UnassignedFluxMeasurement(
+        source_id=candidate.source_id,
         measurement_id=uuid4(),
         ra=1,
         dec=2,
@@ -155,25 +153,25 @@ async def test_failed_promotion_rolls_back_across_reopen(tmp_path):
                 details={},
             )
         )
-        await db.sources.create(source)
-        await db.fluxes.create(measurement)
         await db.unassigned_sources.create(candidate)
-        await db.unassigned_fluxes.create(
-            UnassignedFluxMeasurement(
-                **(measurement.model_dump() | {"source_id": candidate.source_id})
-            )
+        await db.unassigned_fluxes.create(measurement)
+        db.sources.connection.execute(
+            """CREATE TRIGGER reject_decision BEFORE UPDATE OF status ON sources
+               BEGIN SELECT RAISE(ABORT, 'review interrupted'); END"""
         )
-        with pytest.raises(sqlite3.IntegrityError):
+
+        with pytest.raises(sqlite3.IntegrityError, match="review interrupted"):
             await db.unassigned_sources.decide(
                 CandidateDecisionCommand(
                     source_id=candidate.source_id,
                     expected_version=1,
                     reviewer="tester",
                     outcome="novel",
-                    novel_name="duplicate measurement",
+                    novel_name="New source",
                 )
             )
     async with settings.backend as db:
-        assert await db.sources.get_all() == [source]
+        assert await db.sources.get_all() == []
         assert await db.unassigned_sources.get(candidate.source_id) == candidate
-        assert await db.fluxes.get(measurement.measurement_id) == measurement
+        assert await db.unassigned_fluxes.get(measurement.measurement_id) == measurement
+        assert await db.fluxes.observed_source_ids() == []

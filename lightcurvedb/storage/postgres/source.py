@@ -2,13 +2,10 @@
 PostgreSQL implementation of SourceStorage protocol.
 """
 
-from collections.abc import Generator, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
-from copy import copy
-from typing import Any, LiteralString, Self, cast
+from collections.abc import Sequence
+from typing import Any, LiteralString, cast
 from uuid import UUID
 
-from psycopg import AsyncConnection
 from psycopg.rows import class_row, dict_row
 from psycopg.types.json import Jsonb
 
@@ -46,7 +43,7 @@ UPDATE_SOURCE = """
         ra = %(ra)s, dec = %(dec)s, variable = %(variable)s, extra = %(extra)s,
         flux_mjy = %(flux_mjy)s, monitored = %(monitored)s,
         pointing = %(pointing)s, properties = %(properties)s
-    WHERE source_id = %(source_id)s
+    WHERE source_id = %(source_id)s AND NOT is_unassigned
 """
 
 
@@ -71,25 +68,6 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
     """
 
     marker = "%s"
-    transaction_connection: AsyncConnection | None = None
-
-    def connect(self) -> AbstractAsyncContextManager[AsyncConnection]:
-        """Use the candidate promotion's connection when creating its source."""
-        if self.transaction_connection is not None:
-            return nullcontext(self.transaction_connection)
-
-        return super().connect()
-
-    @contextmanager
-    def on_connection(self, connection: AsyncConnection) -> Generator[Self, None, None]:
-        """Create the canonical source in the candidate promotion's transaction."""
-        scoped = copy(self)
-        scoped.transaction_connection = connection
-
-        try:
-            yield scoped
-        finally:
-            scoped.transaction_connection = None
 
     async def read_source_rows(
         self, statement: str, parameters: Sequence[object]
@@ -138,7 +116,7 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         query = """
             SELECT *
             FROM sources
-            WHERE source_id = %(source_id)s
+            WHERE source_id = %(source_id)s AND NOT is_unassigned
         """
 
         with self.tracer.start_as_current_span("get_source") as span:
@@ -158,8 +136,8 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         query = """
             SELECT *
             FROM sources
-            WHERE socat_id = %(socat_id)s
-               OR source_id = %(socat_id)s
+            WHERE (socat_id = %(socat_id)s OR source_id = %(socat_id)s)
+              AND NOT is_unassigned
             ORDER BY (source_id = %(socat_id)s) DESC
             LIMIT 1
         """
@@ -183,6 +161,7 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         query = """
             SELECT *
             FROM sources
+            WHERE NOT is_unassigned
             ORDER BY source_id
         """
 
@@ -206,12 +185,35 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
         with self.tracer.start_as_current_span("delete_source") as span:
             span.set_attribute("source.source_id", str(source_id))
 
-            query = "DELETE FROM sources WHERE source_id = %(source_id)s"
+            if not await self.delete_catalog_source(source_id):
+                raise SourceNotFoundException(f"Source {source_id} not found")
 
-            async with self.cursor() as cur:
-                await cur.execute(query, {"source_id": source_id})
-                if cur.rowcount == 0:
-                    raise SourceNotFoundException(f"Source {source_id} not found")
+    async def delete_catalog_source(
+        self, source_id: UUID, *, fixed_only: bool = False
+    ) -> bool:
+        """Remove the catalog entry while preserving an existing candidate review."""
+        selection = FIXED_SOURCE_FILTER if fixed_only else "NOT is_unassigned"
+        async with self.cursor() as cur, cur.connection.transaction():
+            await cur.execute(
+                f"SELECT status FROM sources WHERE source_id = %s AND {selection} FOR UPDATE",
+                (source_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+            if row[0] is None:
+                await cur.execute(
+                    "DELETE FROM sources WHERE source_id = %s", (source_id,)
+                )
+            else:
+                await cur.execute(
+                    """UPDATE sources SET is_unassigned = TRUE, name = NULL, socat_id = NULL,
+                           flux_mjy = NULL, monitored = FALSE, pointing = FALSE, variable = FALSE,
+                           extra = NULL, properties = NULL
+                       WHERE source_id = %s""",
+                    (source_id,),
+                )
+            return True
 
     async def get_in_bounds(
         self, ra_min: float, ra_max: float, dec_min: float, dec_max: float
@@ -227,6 +229,7 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
                    OR (%(ra_min)s > %(ra_max)s AND
                        (ra >= %(ra_min)s OR ra <= %(ra_max)s)))
               AND dec BETWEEN %(dec_min)s AND %(dec_max)s
+              AND NOT is_unassigned
         """
 
         with self.tracer.start_as_current_span("get_sources_in_bounds") as span:
@@ -267,13 +270,9 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
 
     async def delete_fixed(self, source_id: UUID, missing_ok: bool = False) -> None:
         """Delete a fixed source, optionally ignoring a missing record."""
-        async with self.cursor() as cur:
-            await cur.execute(
-                f"DELETE FROM sources WHERE source_id = %s AND {FIXED_SOURCE_FILTER}",
-                (source_id,),
-            )
-            if not cur.rowcount and not missing_ok:
-                raise CatalogNotFound(f"No fixed source with ID {source_id}")
+        removed = await self.delete_catalog_source(source_id, fixed_only=True)
+        if not removed and not missing_ok:
+            raise CatalogNotFound(f"No fixed source with ID {source_id}")
 
     async def create_sso(self, obj: SolarSystemObject) -> SolarSystemObject:
         """Register a solar system object under its native ID."""
@@ -320,7 +319,8 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
 
             if cur.rowcount:
                 await cur.execute(
-                    "UPDATE sources SET ra=NULL, dec=NULL WHERE source_id=%s OR socat_id=%s",
+                    """UPDATE sources SET ra=NULL, dec=NULL
+                       WHERE (source_id=%s OR socat_id=%s) AND status IS NULL""",
                     (sso_id, sso_id),
                 )
             elif not missing_ok:

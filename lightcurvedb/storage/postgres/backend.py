@@ -36,9 +36,7 @@ async def generate_postgres_backend(
 
     fluxes = PostgresFluxMeasurementStorage(pool, tracer=tracer, meter=meter)
     sources = PostgresSourceStorage(pool, tracer=tracer, meter=meter)
-    unassigned_fluxes = PostgresUnassignedFluxMeasurementStorage(
-        pool, tracer=tracer, meter=meter
-    )
+    unassigned_fluxes = PostgresUnassignedFluxMeasurementStorage(fluxes)
     lightcurves = PostgresLightcurveProvider(
         flux_storage=fluxes, tracer=tracer, meter=meter
     )
@@ -59,7 +57,6 @@ async def generate_postgres_backend(
         analysis=analysis,
         unassigned_sources=PostgresUnassignedSourceStorage(
             pool,
-            sources=sources,
             tracer=tracer,
             meter=meter,
         ),
