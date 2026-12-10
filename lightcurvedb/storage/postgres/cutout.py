@@ -38,6 +38,8 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
     PostgreSQL cutout storage with array aggregations.
     """
 
+    resume_flux_match = "flux.measurement_id = x.measurement_id"
+
     async def setup(self) -> None:
         """
         Set up the cutout storage system (e.g. create the tables).
@@ -68,7 +70,7 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
         resume: bool = False,
     ) -> None:
         """
-        Bulk insert. Resume uses JSON to skip existing measurement IDs.
+        Bulk insert. Resume uses JSON and keeps the stored flux identity.
         """
 
         bulk_insert_mode = (
@@ -132,7 +134,7 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
         """
         ta = pydantic.TypeAdapter(list[Cutout])
 
-        query = """
+        insert = """
             INSERT INTO cutouts (
                 measurement_id,
                 data,
@@ -145,21 +147,13 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
                 flag_overrides,
                 assignment
             )
-            SELECT
-                x.measurement_id,
-                x.data,
-                x.time,
-                x.units,
-                x.frequency,
-                x.module,
-                x.source_id,
-                x.flags,
-                x.flag_overrides,
-                x.assignment
-            FROM jsonb_to_recordset(%(cutouts)s) AS x(
+        """
+        time_type = "timestamptz" if resume else "timestamp"
+        records = f"""
+            jsonb_to_recordset(%(cutouts)s) AS x(
                 measurement_id uuid,
                 data real[][],
-                time timestamp,
+                time {time_type},
                 units text,
                 frequency integer,
                 module text,
@@ -169,10 +163,34 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
                 assignment bigint
             )
         """
+        query = f"{insert} SELECT x.* FROM {records}"
         if resume:
-            query += "ON CONFLICT (measurement_id) DO NOTHING"
+            # Reviews update flux before cutouts, so lock flux until the insert commits.
+            query = f"""
+                WITH incoming AS (
+                    SELECT x.measurement_id, x.data, x.time, x.units, x.frequency,
+                           x.module, flux.source_id, x.flags, x.flag_overrides,
+                           flux.assignment
+                    FROM {records}
+                    LEFT JOIN LATERAL (
+                        SELECT flux.source_id, flux.assignment
+                        FROM flux_measurements AS flux
+                        WHERE {self.resume_flux_match}
+                        FOR SHARE
+                    ) AS flux ON TRUE
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM cutouts
+                        WHERE cutouts.measurement_id = x.measurement_id
+                    )
+                ), inserted AS (
+                    {insert}
+                    SELECT * FROM incoming WHERE source_id IS NOT NULL
+                    ON CONFLICT (measurement_id) DO NOTHING
+                )
+                SELECT measurement_id FROM incoming WHERE source_id IS NULL LIMIT 1
+            """
 
-        async with self.cursor() as cur:
+        async with self.cursor() as cur, cur.connection.transaction():
             with self.tracer.start_as_current_span(
                 "prepare_batch_cutouts_for_jsonb"
             ) as span:
@@ -183,8 +201,10 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
                 span.set_attribute("cutout.payload_size_bytes", len(payload))
 
             await cur.execute(query, {"cutouts": payload})
-
-        return
+            if resume and (missing := await cur.fetchone()) is not None:
+                raise ValueError(
+                    f"No matching flux measurement for cutout {missing[0]}"
+                )
 
     async def _insert_batch_data_rowwise(self, cutouts: list[Cutout]) -> None:
         """

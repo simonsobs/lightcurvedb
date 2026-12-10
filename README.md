@@ -189,9 +189,12 @@ with no eligible measurements produces no point.
 
 For interrupted JSON observation uploads, SQL backends support
 `create_batch(..., resume=True)` for fluxes and cutouts. Existing rows keep their
-stored data and review state. The retry identity is the measurement UUID, plus
-the observation time for TimescaleDB fluxes. New rows still undergo normal
-constraint checks. The Parquet backend does not support resumable batches.
+stored data and review state. A missing cutout takes its source and assignment
+from the stored flux measurement. The retry identity is the measurement UUID,
+plus the observation time when matching a TimescaleDB flux. PostgreSQL and
+TimescaleDB index complete map provenance for newly stored forced photometry.
+New rows still undergo normal constraint checks. The Parquet backend does not
+support resumable batches.
 
 Run `lightcurvedb-setup` to initialize an empty PostgreSQL or TimescaleDB
 database. TimescaleDB applies the flag filter in its 1-, 7-, and 30-day

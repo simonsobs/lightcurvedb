@@ -96,6 +96,8 @@ def create_objects(base: str, relative_to: Path, telescope: str) -> MapObservati
         ivar_path=filenames.get("ivar"),
         rho_path=filenames.get("rho"),
         kappa_path=filenames.get("kappa"),
+        flux_path=filenames.get("flux"),
+        snr_path=filenames.get("snr"),
         mean_time_path=filenames.get("time"),
         tube_slot=file_info["tube_slot"],
         frequency=file_info["frequency"],

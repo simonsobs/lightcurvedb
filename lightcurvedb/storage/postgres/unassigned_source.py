@@ -101,7 +101,7 @@ class PostgresUnassignedSourceStorage(
                 FROM sources
                 WHERE source_id = ANY(%(source_ids)s) AND status IS NOT NULL
                 ORDER BY source_id
-                FOR UPDATE
+                FOR NO KEY UPDATE
             )
             SELECT * FROM locked_sources
         """
@@ -204,7 +204,7 @@ class PostgresUnassignedSourceStorage(
             SELECT status, version, ra, dec
             FROM sources
             WHERE source_id = %(source_id)s AND status IS NOT NULL
-            FOR UPDATE
+            FOR NO KEY UPDATE
         """
         update_source_query = """
             UPDATE sources

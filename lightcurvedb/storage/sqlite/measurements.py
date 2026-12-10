@@ -223,7 +223,34 @@ class SQLiteCutoutStorage(SQLiteObservationStorage):
     async def create_batch(
         self, cutouts: list[Cutout], bulk_insert_mode=None, *, resume: bool = False
     ) -> None:
-        await self.insert_batch(cutouts, resume=resume)
+        if not resume:
+            await self.insert_batch(cutouts)
+            return
+
+        async with self.connection.transaction() as db:
+            restored = []
+            for cutout in cutouts:
+                row = db.execute(
+                    """SELECT flux.source_id, flux.assignment, cutouts.measurement_id
+                       FROM flux_measurements AS flux
+                       LEFT JOIN cutouts USING (measurement_id)
+                       WHERE flux.measurement_id = ?""",
+                    (str(cutout.measurement_id),),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(
+                        f"No matching flux measurement for cutout {cutout.measurement_id}"
+                    )
+                if row["measurement_id"] is None:
+                    restored.append(
+                        cutout.model_copy(
+                            update={
+                                "source_id": UUID(row["source_id"]),
+                                "assignment": row["assignment"],
+                            }
+                        )
+                    )
+            self.insert(restored, on_conflict="ON CONFLICT (measurement_id) DO NOTHING")
 
     async def retrieve_cutouts_for_source(
         self, source_id: UUID, *, unassigned: bool = False

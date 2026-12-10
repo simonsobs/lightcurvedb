@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from lightcurvedb.models import (
 )
 from lightcurvedb.models.exceptions import (
     CatalogConflict,
+    CutoutNotFoundException,
     FluxMeasurementNotFoundException,
     SourceNotFoundException,
     UnassignedFluxMeasurementNotFoundException,
@@ -36,6 +37,7 @@ from lightcurvedb.storage.parquet.flux import PandasFluxMeasurementStorage
 from lightcurvedb.storage.postgres.historical_extraction import (
     PostgresHistoricalExtractionStorage,
 )
+from lightcurvedb.storage.timescale.cutout import TimescaleCutoutStorage
 
 
 async def _create_candidate(backend, *, source_id, now, instrument):
@@ -195,6 +197,97 @@ async def test_resumed_observations_preserve_reviewed_values(backend):
         await backend.fluxes.create_batch([missing_source], resume=True)
 
 
+@pytest.mark.parametrize("outcome", ["unmatched", "novel", "noise", "merged"])
+@pytest.mark.asyncio(loop_scope="session")
+async def test_resume_cutout_uses_current_flux_identity(backend, outcome):
+    if isinstance(backend.fluxes, PandasFluxMeasurementStorage):
+        pytest.skip("Resume requires a SQL backend")
+
+    now = datetime.now(timezone(timedelta(hours=-4)))
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=now, instrument=instrument
+    )
+    cutout = await backend.cutouts.retrieve_cutout(
+        source.source_id, measurement.measurement_id, unassigned=True
+    )
+    await backend.cutouts.delete(cutout.measurement_id)
+    cutout = cutout.model_copy(update={"time": now})
+    source_id = source.source_id
+    expected_assignment = PhotometryAssignment.UNASSIGNED
+
+    if outcome == "merged":
+        target, _ = await _create_candidate(
+            backend, source_id=uuid4(), now=now, instrument=instrument
+        )
+        await backend.unassigned_sources.merge(
+            CandidateMergeCommand(
+                source_id=source_id,
+                target_source_id=target.source_id,
+                expected_version=source.version,
+                reviewer="test-reviewer",
+            )
+        )
+        source_id = target.source_id
+    elif outcome in ("novel", "noise"):
+        await backend.unassigned_sources.decide(
+            CandidateDecisionCommand(
+                source_id=source_id,
+                expected_version=source.version,
+                outcome=outcome,
+                reviewer="test-reviewer",
+                novel_name="ACT replay target" if outcome == "novel" else None,
+            )
+        )
+        expected_assignment = (
+            PhotometryAssignment.ASSIGNED
+            if outcome == "novel"
+            else PhotometryAssignment.NOISE
+        )
+
+    await backend.fluxes.create_batch([measurement], resume=True)
+    await backend.cutouts.create_batch([cutout], resume=True)
+
+    flux = await backend.unassigned_fluxes.get(measurement.measurement_id)
+    restored = await backend.cutouts.retrieve_cutout(
+        source_id, measurement.measurement_id, unassigned=True
+    )
+    assert restored.source_id == flux.source_id == source_id
+    assert restored.assignment == flux.assignment == expected_assignment
+    assert restored.time == flux.time == now
+    assert restored.data == cutout.data
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_resume_cutouts_rolls_back_when_flux_is_missing(backend):
+    if isinstance(backend.fluxes, PandasFluxMeasurementStorage):
+        pytest.skip("Resume requires a SQL backend")
+
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=datetime.now(UTC), instrument=instrument
+    )
+    cutout = await backend.cutouts.retrieve_cutout(
+        source.source_id, measurement.measurement_id, unassigned=True
+    )
+    await backend.cutouts.delete(cutout.measurement_id)
+    if isinstance(backend.cutouts, TimescaleCutoutStorage):
+        unmatched = cutout.model_copy(
+            update={"time": cutout.time + timedelta(seconds=1)}
+        )
+    else:
+        unmatched = cutout.model_copy(update={"measurement_id": uuid4()})
+
+    with pytest.raises(
+        ValueError, match=f"No matching flux.*{unmatched.measurement_id}"
+    ):
+        await backend.cutouts.create_batch([cutout, unmatched], resume=True)
+    with pytest.raises(CutoutNotFoundException):
+        await backend.cutouts.retrieve_cutout(
+            cutout.source_id, cutout.measurement_id, unassigned=True
+        )
+
+
 @pytest.mark.asyncio(loop_scope="session")
 async def test_historical_queue_failure_rolls_back_review(backend, monkeypatch):
     storage = backend.historical_extractions
@@ -310,8 +403,9 @@ async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
     } == {original_id: key, other_id: other_key}
 
 
+@pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.asyncio(loop_scope="session")
-async def test_map_photometry_reuses_forced_provenance_from_batch(backend):
+async def test_map_photometry_reuses_forced_provenance_from_batch(backend, resume):
     if backend.historical_extractions is None:
         pytest.skip("Requires a transactional map photometry writer")
 
@@ -354,15 +448,47 @@ async def test_map_photometry_reuses_forced_provenance_from_batch(backend):
     )
     second_detection = detection.model_copy(update={"measurement_id": uuid4()})
     fluxes = backend.fluxes
-    await fluxes.create_batch(
-        [malformed, detection, second_detection, legacy], bulk_insert_mode="json"
-    )
+    batch = [malformed, detection, second_detection, legacy]
+    catalog_measurements = {malformed.measurement_id, legacy.measurement_id}
+    map_keys = {}
+    key = MapPhotometryKey.model_validate(extra)
+    if resume:
+        second_key = key.model_copy(update={"map_id": uuid4()})
+        second_map = legacy.model_copy(
+            update={
+                "measurement_id": uuid4(),
+                "extra": MeasurementMetadata(**second_key.model_dump(mode="json")),
+            }
+        )
+        batch.append(second_map)
+        catalog_measurements.add(second_map.measurement_id)
+        map_keys = {legacy.measurement_id: key, second_map.measurement_id: second_key}
+
+    await fluxes.create_batch(batch, bulk_insert_mode="json", resume=resume)
+    if resume:
+        await fluxes.create_batch(batch, resume=True)
+
+    async with fluxes.cursor() as cur:
+        await cur.execute(
+            """SELECT measurement_id, map_id, map_type, mapcat_catalog, photometry_product
+               FROM flux_measurements WHERE source_id = %s AND map_id IS NOT NULL""",
+            (source_id,),
+        )
+        assert {
+            measurement_id: MapPhotometryKey(
+                map_id=map_id,
+                map_type=map_type,
+                mapcat_catalog=catalog,
+                photometry_product=product,
+            )
+            async for measurement_id, map_id, map_type, catalog, product in cur
+        } == map_keys
+
     assert {
         observation.measurement_id
         for observation in await backend.unassigned_fluxes.get_for_source(source_id)
     } == {detection.measurement_id, second_detection.measurement_id}
 
-    key = MapPhotometryKey.model_validate(extra)
     retry = legacy.model_copy(
         update={
             "measurement_id": uuid4(),
@@ -373,7 +499,7 @@ async def test_map_photometry_reuses_forced_provenance_from_batch(backend):
     assert {
         observation.measurement_id
         for observation in await fluxes.get_all_for_source(source_id)
-    } == {malformed.measurement_id, legacy.measurement_id}
+    } == catalog_measurements
 
 
 @pytest.mark.asyncio(loop_scope="session")

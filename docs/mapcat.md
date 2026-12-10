@@ -19,6 +19,10 @@ lightcurvedb-setup
 
 The same database holds sources, lightcurves and maps. For Parquet use `LIGHTCURVEDB_BACKEND_TYPE=parquet` and `LIGHTCURVEDB_PARQUET_BASE_PATH`. Each map relation has its own file, including links between observations, maps, and coadds.
 
+Processing scripts that use `mapcat.helper.settings.client` can set
+`MAPCAT_SQLITE_PATH` to use a separate local map catalog. The
+`LIGHTCURVEDB_*` settings continue to select the measurements backend.
+
 ## Register and query maps
 
 The ACT ingest command expects each intensity FITS file to have a matching `_info.hdf`. Run sky coverage after ingesting the time maps.

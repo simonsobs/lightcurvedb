@@ -11,10 +11,11 @@ from lightcurvedb.config import Settings as DatabaseSettings
 
 
 class Settings(BaseSettings):
-    """Local directories used to resolve paths stored in the map catalog."""
+    """Locations for the map catalog database and map products."""
 
     model_config = SettingsConfigDict(env_prefix="MAPCAT_")
 
+    sqlite_path: Path | None = None
     depth_one_parent: Path = Path(os.environ.get("DEPTH_ONE_PARENT", "."))
     depth_one_coadd_parent: Path = Path(os.environ.get("DEPTH_ONE_COADD_PARENT", "."))
     atomic_parent: Path = Path(os.environ.get("ATOMIC_PARENT", "."))
@@ -23,10 +24,17 @@ class Settings(BaseSettings):
     @cached_property
     def client(self) -> StorageClient:
         """Use the configured LightcurveDB backend for this processing session."""
-        return StorageClient(DatabaseSettings())
+        database = (
+            DatabaseSettings(backend_type="sqlite", sqlite_path=self.sqlite_path)
+            if self.sqlite_path is not None
+            else DatabaseSettings()
+        )
+        return StorageClient(database)
 
     @property
     def database_name(self) -> str:
+        if self.sqlite_path is not None:
+            return str(self.sqlite_path)
         database = DatabaseSettings()
         if database.backend_type == "sqlite":
             return str(database.sqlite_path)

@@ -49,6 +49,8 @@ def test_act_ingest_and_coverage(client, tmp_path):
     product = enmap.ones(shape, wcs)
     enmap.write_map(str(base) + "_map.fits", product)
     enmap.write_map(str(base) + "_time.fits", product)
+    enmap.write_map(str(base) + "_flux.fits", product)
+    enmap.write_map(str(base) + "_snr.fits", product)
 
     act.core(
         client, Namespace(glob="*_map.fits", relative_to=tmp_path, telescope="act")
@@ -57,6 +59,8 @@ def test_act_ingest_and_coverage(client, tmp_path):
     assert len(maps) == 1
     dmap = maps[0]
     assert str(dmap.coverage_path) == base.name + "_map.fits"
+    assert dmap.flux_path == base.name + "_flux.fits"
+    assert dmap.snr_path == base.name + "_snr.fits"
     assert mapmaking.maps_containing_obs("obs_1505603190_pa4", client) == maps
     update_sky_coverage.core(client, relative_to=tmp_path)
     point = ICRS(ra=23 * u.deg, dec=3 * u.deg)

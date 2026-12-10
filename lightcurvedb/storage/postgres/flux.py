@@ -248,7 +248,7 @@ class PostgresFluxMeasurementStorage(
             INSERT INTO flux_measurements (
                 measurement_id, frequency, module, source_id, time, ra, dec,
                 ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags, flag_overrides,
-                assignment
+                assignment, map_id, map_type, mapcat_catalog, photometry_product
             )
             SELECT
                 x.measurement_id,
@@ -265,7 +265,11 @@ class PostgresFluxMeasurementStorage(
                 x.extra,
                 x.flags,
                 x.flag_overrides,
-                x.assignment
+                x.assignment,
+                x.map_id,
+                x.map_type,
+                x.mapcat_catalog,
+                x.photometry_product
             FROM jsonb_to_recordset(%(payload)s::jsonb) AS x(
                 measurement_id uuid,
                 frequency integer,
@@ -281,7 +285,11 @@ class PostgresFluxMeasurementStorage(
                 extra jsonb,
                 flags bigint,
                 flag_overrides bigint,
-                assignment bigint
+                assignment bigint,
+                map_id uuid,
+                map_type text,
+                mapcat_catalog text,
+                photometry_product text
             )
         """
         if resume:
@@ -292,10 +300,24 @@ class PostgresFluxMeasurementStorage(
                 "prepare_batch_data_for_jsonb"
             ) as span:
                 span.set_attribute("flux.num_measurements", len(data))
-                payload = ta.dump_json(data).decode("utf-8")
+                if resume:
+                    records = ta.dump_python(data)
+                    for measurement, record in zip(data, records, strict=True):
+                        if measurement.assignment != PhotometryAssignment.FORCED:
+                            continue
+                        try:
+                            key = measurement.map_photometry_key
+                        except pydantic.ValidationError:
+                            # Keep unrecognized provenance as metadata.
+                            continue
+                        if key is not None:
+                            record.update(key.model_dump())
+                    payload = pydantic.TypeAdapter(list[dict]).dump_json(records)
+                else:
+                    payload = ta.dump_json(data)
                 span.set_attribute("flux.payload_size_bytes", len(payload))
 
-            await cur.execute(query, {"payload": payload})
+            await cur.execute(query, {"payload": payload.decode("utf-8")})
 
         return []
 

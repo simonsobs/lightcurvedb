@@ -11,6 +11,10 @@ class TimescaleCutoutStorage(PostgresCutoutStorage):
     PostgreSQL cutout storage with array aggregations.
     """
 
+    resume_flux_match = (
+        PostgresCutoutStorage.resume_flux_match + " AND flux.time = x.time"
+    )
+
     async def setup(self) -> None:
         """
         Set up the cutout storage system (e.g. create the tables).

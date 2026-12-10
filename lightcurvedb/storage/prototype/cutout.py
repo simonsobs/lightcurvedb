@@ -29,7 +29,7 @@ class ProvidesCutoutStorage(Protocol):
         resume: bool = False,
     ) -> None:
         """
-        Bulk insert. Resume skips cutouts with an existing measurement ID.
+        Bulk insert. Resume skips existing IDs and uses the stored flux identity.
         """
         ...
 
