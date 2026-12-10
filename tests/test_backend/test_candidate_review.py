@@ -32,6 +32,7 @@ from lightcurvedb.models.review import (
     CandidateMergeCommand,
     ExternalMatchEvidence,
 )
+from lightcurvedb.storage.parquet.flux import PandasFluxMeasurementStorage
 from lightcurvedb.storage.postgres.historical_extraction import (
     PostgresHistoricalExtractionStorage,
 )
@@ -139,6 +140,59 @@ async def test_novel_decision_queues_extraction_for_original_source(backend):
     completed = await storage.update_status(retry, "completed")
     assert completed.status == "completed"
     assert await storage.get_run(run.extraction_id) == completed
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_resumed_observations_preserve_reviewed_values(backend):
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=datetime.now(UTC), instrument=instrument
+    )
+    cutout = await backend.cutouts.retrieve_cutout(
+        source.source_id, measurement.measurement_id, unassigned=True
+    )
+    if isinstance(backend.fluxes, PandasFluxMeasurementStorage):
+        with pytest.raises(ValueError, match="require a SQL backend"):
+            await backend.fluxes.create_batch([measurement], resume=True)
+        with pytest.raises(ValueError, match="require a SQL backend"):
+            await backend.cutouts.create_batch([cutout], resume=True)
+        return
+
+    await backend.unassigned_sources.decide(
+        CandidateDecisionCommand(
+            source_id=source.source_id,
+            expected_version=1,
+            outcome="novel",
+            reviewer="test-reviewer",
+            novel_name="ACT retry target",
+        )
+    )
+    new_measurement = measurement.model_copy(update={"measurement_id": uuid4()})
+    new_cutout = cutout.model_copy(
+        update={"measurement_id": new_measurement.measurement_id}
+    )
+    await backend.fluxes.create_batch([measurement, new_measurement], resume=True)
+    await backend.cutouts.create_batch([cutout, new_cutout], resume=True)
+
+    assert (await backend.fluxes.get(measurement.measurement_id)).assignment == (
+        PhotometryAssignment.ASSIGNED
+    )
+    inserted = await backend.unassigned_fluxes.get(new_measurement.measurement_id)
+    assert inserted.source_id == source.source_id
+    assert inserted.assignment == PhotometryAssignment.UNASSIGNED
+    stored_cutouts = await backend.cutouts.retrieve_cutouts_for_source(
+        source.source_id, unassigned=True
+    )
+    assert {row.measurement_id: row.assignment for row in stored_cutouts} == {
+        measurement.measurement_id: PhotometryAssignment.ASSIGNED,
+        new_measurement.measurement_id: PhotometryAssignment.UNASSIGNED,
+    }
+
+    missing_source = new_measurement.model_copy(
+        update={"measurement_id": uuid4(), "source_id": uuid4()}
+    )
+    with pytest.raises((ForeignKeyViolation, sqlite3.IntegrityError)):
+        await backend.fluxes.create_batch([missing_source], resume=True)
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -298,8 +352,15 @@ async def test_map_photometry_reuses_forced_provenance_from_batch(backend):
             "assignment": PhotometryAssignment.UNASSIGNED,
         }
     )
+    second_detection = detection.model_copy(update={"measurement_id": uuid4()})
     fluxes = backend.fluxes
-    await fluxes.create_batch([malformed, detection, legacy], bulk_insert_mode="json")
+    await fluxes.create_batch(
+        [malformed, detection, second_detection, legacy], bulk_insert_mode="json"
+    )
+    assert {
+        observation.measurement_id
+        for observation in await backend.unassigned_fluxes.get_for_source(source_id)
+    } == {detection.measurement_id, second_detection.measurement_id}
 
     key = MapPhotometryKey.model_validate(extra)
     retry = legacy.model_copy(

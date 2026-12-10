@@ -25,9 +25,11 @@ class ProvidesCutoutStorage(Protocol):
         self,
         cutouts: list[Cutout],
         bulk_insert_mode: Literal["text", "json", "csv", "rowwise"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """
-        Store a cutout for a given source and band.
+        Bulk insert. Resume skips cutouts with an existing measurement ID.
         """
         ...
 

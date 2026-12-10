@@ -72,6 +72,10 @@ OBSERVATION_ASSIGNMENT = (
 CATALOG_OBSERVATIONS = f"assignment IN {tuple(map(int, CATALOG_ASSIGNMENTS))}"
 REVIEW_OBSERVATIONS = f"assignment IN {tuple(map(int, REVIEW_ASSIGNMENTS))}"
 
+FORCED_MAP_PROVENANCE = (
+    f"assignment = {PhotometryAssignment.FORCED} AND map_id IS NOT NULL"
+)
+
 FLUX_MAP_PROVENANCE_COLUMNS = """
     map_id UUID,
     map_type TEXT,
@@ -120,7 +124,7 @@ FOR EACH ROW WHEN (NEW.assignment IN {DETECTION_ASSIGNMENTS})
 EXECUTE FUNCTION record_flux_for_review();
 """
 
-FLUX_INDEXES = """
+FLUX_INDEXES = f"""
 CREATE INDEX IF NOT EXISTS idx_flux_source_id
     ON flux_measurements (source_id);
 
@@ -129,7 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_flux_time
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_source_map_product
     ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
-    WHERE map_id IS NOT NULL;
+    WHERE {FORCED_MAP_PROVENANCE};
 """
 
 CUTOUT_SCHEMA = f"""

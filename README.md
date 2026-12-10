@@ -187,6 +187,12 @@ masks for each measurement. Binned lightcurves use only measurements with
 zero active flags. Fully overridden measurements contribute normally. A bin
 with no eligible measurements produces no point.
 
+For interrupted JSON observation uploads, SQL backends support
+`create_batch(..., resume=True)` for fluxes and cutouts. Existing rows keep their
+stored data and review state. The retry identity is the measurement UUID, plus
+the observation time for TimescaleDB fluxes. New rows still undergo normal
+constraint checks. The Parquet backend does not support resumable batches.
+
 Run `lightcurvedb-setup` to initialize an empty PostgreSQL or TimescaleDB
 database. TimescaleDB applies the flag filter in its 1-, 7-, and 30-day
 continuous aggregates. The source-catalog median uses the filtered 30-day

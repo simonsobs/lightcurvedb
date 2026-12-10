@@ -33,9 +33,11 @@ class ProvidesFluxMeasurementStorage(Protocol):
         self,
         measurements: list[FluxMeasurement],
         bulk_insert_mode: Literal["unnest", "json", "csv"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """
-        Bulk insert
+        Bulk insert. Resume skips measurements with an existing measurement key.
         """
         ...
 

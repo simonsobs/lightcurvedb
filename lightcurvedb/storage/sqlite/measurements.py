@@ -37,6 +37,17 @@ class SQLiteObservationStorage(SQLiteTable):
         state = REVIEW_OBSERVATIONS if unassigned else CATALOG_OBSERVATIONS
         return f"(SELECT * FROM {self.table} WHERE {state})"
 
+    async def insert_batch(
+        self,
+        observations: list[FluxMeasurement] | list[Cutout],
+        *,
+        resume: bool = False,
+    ) -> None:
+        """Bulk insert, optionally skipping existing measurement IDs."""
+        on_conflict = "ON CONFLICT (measurement_id) DO NOTHING" if resume else ""
+        async with self.connection.transaction():
+            self.insert(observations, on_conflict=on_conflict)
+
 
 class SQLiteFluxStorage(SQLiteObservationStorage):
     table = "flux_measurements"
@@ -72,10 +83,13 @@ class SQLiteFluxStorage(SQLiteObservationStorage):
         return measurement.measurement_id
 
     async def create_batch(
-        self, measurements: list[FluxMeasurement], bulk_insert_mode=None
+        self,
+        measurements: list[FluxMeasurement],
+        bulk_insert_mode=None,
+        *,
+        resume: bool = False,
     ) -> None:
-        async with self.connection.transaction():
-            self.insert(measurements)
+        await self.insert_batch(measurements, resume=resume)
 
     async def ingest_dataframe(self, parquet_bytes: BytesIO, parquet_ingest_mode=None):
         table = pq.read_table(parquet_bytes)
@@ -206,9 +220,10 @@ class SQLiteCutoutStorage(SQLiteObservationStorage):
             self.insert([cutout])
         return cutout.measurement_id
 
-    async def create_batch(self, cutouts: list[Cutout], bulk_insert_mode=None) -> None:
-        async with self.connection.transaction():
-            self.insert(cutouts)
+    async def create_batch(
+        self, cutouts: list[Cutout], bulk_insert_mode=None, *, resume: bool = False
+    ) -> None:
+        await self.insert_batch(cutouts, resume=resume)
 
     async def retrieve_cutouts_for_source(
         self, source_id: UUID, *, unassigned: bool = False

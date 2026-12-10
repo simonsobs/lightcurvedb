@@ -64,19 +64,23 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
         self,
         cutouts: list[Cutout],
         bulk_insert_mode: Literal["text", "json", "csv", "rowwise"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """
-        Store a cutout for a given source and band.
+        Bulk insert. Resume uses JSON to skip existing measurement IDs.
         """
 
-        bulk_insert_mode = bulk_insert_mode or settings.bulk_insert_mode_cutouts
+        bulk_insert_mode = (
+            "json" if resume else bulk_insert_mode or settings.bulk_insert_mode_cutouts
+        )
 
         with self.tracer.start_as_current_span("create_batch_cutouts") as span:
             span.set_attribute("cutout.num_cutouts", len(cutouts))
             span.set_attribute("cutout.bulk_insert_mode", bulk_insert_mode)
 
             if bulk_insert_mode == "json":
-                return await self._insert_batch_data_json(cutouts)
+                return await self._insert_batch_data_json(cutouts, resume=resume)
             elif bulk_insert_mode == "csv":
                 return await self._insert_batch_data_copy_csv(cutouts)
             elif bulk_insert_mode == "text":
@@ -120,7 +124,9 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
                         data = c.model_dump(context={"target": "postgres"})
                         await copy.write_row(tuple(data.values()))
 
-    async def _insert_batch_data_json(self, cutouts: list[Cutout]) -> None:
+    async def _insert_batch_data_json(
+        self, cutouts: list[Cutout], *, resume: bool
+    ) -> None:
         """
         Insert batch data using JSON.
         """
@@ -163,6 +169,8 @@ class PostgresCutoutStorage(ProvidesCutoutStorage, PostgresPoolUser):
                 assignment bigint
             )
         """
+        if resume:
+            query += "ON CONFLICT (measurement_id) DO NOTHING"
 
         async with self.cursor() as cur:
             with self.tracer.start_as_current_span(

@@ -2,6 +2,7 @@ from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.storage.postgres.schema import (
     CATALOG_OBSERVATIONS,
     FLUX_MAP_PROVENANCE_COLUMNS,
+    FORCED_MAP_PROVENANCE,
     OBSERVATION_ASSIGNMENT,
 )
 
@@ -55,7 +56,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_measurements_measurement_id
 
 CREATE INDEX IF NOT EXISTS idx_flux_source_map_product
     ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
-    WHERE map_id IS NOT NULL;
+    WHERE {FORCED_MAP_PROVENANCE};
 """
 
 CUTOUT_SCHEMA = f"""

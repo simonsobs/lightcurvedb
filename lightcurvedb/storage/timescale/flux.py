@@ -21,6 +21,8 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
     TimescaleDB flux measurement storage with array aggregations.
     """
 
+    measurement_key = "measurement_id, time"
+
     async def setup(self) -> None:
         await self.setup_schema(
             FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES, FLUX_REVIEW_TRIGGER
@@ -36,7 +38,7 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
         ):
             return await self.create_for_map(measurement)
 
-        conflict = "ON CONFLICT (measurement_id, time) DO NOTHING"
+        conflict = f"ON CONFLICT ({self.measurement_key}) DO NOTHING"
         if measurement.assignment == PhotometryAssignment.FORCED:
             conflict = f"""
                 ON CONFLICT (time, frequency, module, source_id)

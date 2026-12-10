@@ -95,8 +95,13 @@ class PandasFluxMeasurementStorage(ProvidesFluxMeasurementStorage):
         self,
         measurements: list[FluxMeasurement],
         bulk_insert_mode: Literal["unnest", "json", "csv"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """Bulk insert assigned and candidate measurements."""
+        if resume:
+            raise ValueError("Resumable observations require a SQL backend")
+
         source_path = self.base_path.with_name("sources.parquet")
         detections = [
             row

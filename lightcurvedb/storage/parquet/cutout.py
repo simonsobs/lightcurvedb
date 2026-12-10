@@ -33,8 +33,13 @@ class PandasCutoutStorage(ProvidesCutoutStorage):
         self,
         cutouts: list[Cutout],
         bulk_insert_mode: Literal["text", "json", "csv", "rowwise"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """Store a batch of cutouts."""
+        if resume:
+            raise ValueError("Resumable observations require a SQL backend")
+
         await append_observations(self.base_path, cutouts)
 
     @asyncify

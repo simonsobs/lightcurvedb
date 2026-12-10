@@ -29,6 +29,7 @@ from lightcurvedb.storage.postgres.schema import (
     FLUX_INDEXES,
     FLUX_MEASUREMENTS_TABLE,
     FLUX_REVIEW_TRIGGER,
+    FORCED_MAP_PROVENANCE,
     REVIEW_OBSERVATIONS,
 )
 from lightcurvedb.storage.prototype.flux import ProvidesFluxMeasurementStorage
@@ -55,6 +56,8 @@ class PostgresFluxMeasurementStorage(
     """
     PostgreSQL flux measurement storage with array aggregations.
     """
+
+    measurement_key = "measurement_id"
 
     async def setup(self) -> None:
         await self.setup_schema(
@@ -123,9 +126,9 @@ class PostgresFluxMeasurementStorage(
                 (f"map_photometry:{lock_key}",),
             )
             await cur.execute(
-                """
+                f"""
                 SELECT measurement_id FROM flux_measurements
-                WHERE source_id = %(source_id)s AND assignment = %(assignment)s
+                WHERE source_id = %(source_id)s AND {FORCED_MAP_PROVENANCE}
                     AND mapcat_catalog = %(mapcat_catalog)s
                     AND photometry_product = %(photometry_product)s
                     AND map_type = %(map_type)s AND map_id = %(map_id)s
@@ -196,12 +199,15 @@ class PostgresFluxMeasurementStorage(
         self,
         measurements: list[FluxMeasurement],
         bulk_insert_mode: Literal["unnest", "json", "csv"] | None = None,
+        *,
+        resume: bool = False,
     ) -> None:
         """
-        Bulk insert. Allows for over-ride of the dumper otherwise reads
-        from the settings.
+        Bulk insert. Resume uses JSON to skip existing measurement keys.
         """
-        bulk_insert_mode = bulk_insert_mode or settings.bulk_insert_mode
+        bulk_insert_mode = (
+            "json" if resume else bulk_insert_mode or settings.bulk_insert_mode
+        )
 
         with self.tracer.start_as_current_span(
             "create_batch_flux_measurements"
@@ -210,7 +216,7 @@ class PostgresFluxMeasurementStorage(
             span.set_attribute("flux.bulk_insert_mode", bulk_insert_mode)
 
             if bulk_insert_mode == "json":
-                return await self._insert_batch_data_json(measurements)
+                return await self._insert_batch_data_json(measurements, resume=resume)
             elif bulk_insert_mode == "csv":
                 return await self._insert_batch_data_copy_csv(measurements)
             else:
@@ -230,7 +236,9 @@ class PostgresFluxMeasurementStorage(
 
                 return await self._insert_batch_data(data)
 
-    async def _insert_batch_data_json(self, data: list[FluxMeasurement]) -> None:
+    async def _insert_batch_data_json(
+        self, data: list[FluxMeasurement], *, resume: bool
+    ) -> None:
         """
         Bulk insert using JSONB payload + jsonb_to_recordset.
         """
@@ -276,6 +284,8 @@ class PostgresFluxMeasurementStorage(
                 assignment bigint
             )
         """
+        if resume:
+            query += f"ON CONFLICT ({self.measurement_key}) DO NOTHING"
 
         async with self.cursor() as cur:
             with self.tracer.start_as_current_span(

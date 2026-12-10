@@ -38,14 +38,14 @@ class SQLiteTable:
                 values[name] = value.astimezone(UTC).isoformat(timespec="microseconds")
         return values
 
-    def insert(self, records: Sequence[BaseModel]) -> None:
+    def insert(self, records: Sequence[BaseModel], *, on_conflict: str = "") -> None:
         """Insert into the caller's transaction."""
         if not records:
             return
         columns = list(self.parameters(records[0]))
         markers = ", ".join(f":{name}" for name in columns)
         self.connection.executemany(
-            f"INSERT INTO {self.table} ({', '.join(columns)}) VALUES ({markers})",
+            f"INSERT INTO {self.table} ({', '.join(columns)}) VALUES ({markers}) {on_conflict}",
             (self.parameters(record) for record in records),
         )
 
