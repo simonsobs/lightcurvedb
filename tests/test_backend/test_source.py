@@ -75,6 +75,22 @@ async def test_source_read_in_radius(backend):
 
 
 @pytest.mark.asyncio(loop_scope="session")
+async def test_source_read_in_radius_wraps_ra(backend):
+    east = Source(ra=179.8, dec=0)
+    west = Source(ra=180.2, dec=0)
+    await backend.sources.create_batch([east, west])
+    try:
+        sources = await source_read_in_radius((180.1, 0), 0.5, backend)
+        equivalent_sources = await source_read_in_radius((-179.9, 0), 0.5, backend)
+        source_ids = {source.source_id for source in sources}
+        assert {east.source_id, west.source_id} <= source_ids
+        assert {source.source_id for source in equivalent_sources} == source_ids
+    finally:
+        await backend.sources.delete(east.source_id)
+        await backend.sources.delete(west.source_id)
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_read_source_fails(backend):
     with pytest.raises(SourceNotFoundException):
         await backend.sources.get(uuid.uuid4())

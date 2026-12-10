@@ -5,7 +5,7 @@ Extensions to core for sources.
 import asyncio
 from math import cos, radians
 
-from lightcurvedb.models.source import Source, SourceProperties
+from lightcurvedb.models.source import Source, SourceProperties, signed_ra
 from lightcurvedb.storage.prototype.backend import Backend
 
 
@@ -35,13 +35,15 @@ async def source_read_in_radius(
     """
     Read sources in a bounding square of half-width `radius` degrees.
 
-    The center is (RA, Dec) in degrees, in [-180, 180] and [-90, 90].
-    Longitude half-width scales by 1/cos(Dec). A box touching either pole
-    includes every longitude within its declination range.
+    The center is (RA, Dec) in degrees. RA accepts either the signed or
+    unsigned convention, and Dec is in [-90, 90]. Longitude half-width
+    scales by 1/cos(Dec). A box touching either pole includes every
+    longitude within its declination range.
     """
     ra, dec = center
-    if not (-180 <= ra <= 180 and -90 <= dec <= 90):
-        raise ValueError(f"Ra, dec out of bounds {ra}, {dec}")
+    ra = signed_ra(ra)
+    if not -90 <= dec <= 90:
+        raise ValueError(f"Dec out of bounds {dec}")
 
     if not radius > 0:
         raise ValueError(
