@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 
 from lightcurvedb.models import (
@@ -24,6 +25,28 @@ from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
 from lightcurvedb.storage.postgres.historical_extraction import (
     PostgresHistoricalExtractionStorage,
 )
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def created_source_ids(backend):
+    """Remove temporary canonical sources from the session-scoped backend."""
+    source_ids = []
+    yield source_ids
+    for source_id in source_ids:
+        async with backend.sources.cursor() as cursor:
+            await cursor.execute(
+                "DELETE FROM historical_extraction_runs WHERE source_id = %s",
+                (source_id,),
+            )
+            await cursor.execute(
+                "DELETE FROM cutouts WHERE source_id = %s", (source_id,)
+            )
+            await cursor.execute(
+                "DELETE FROM flux_measurements WHERE source_id = %s", (source_id,)
+            )
+            await cursor.execute(
+                "DELETE FROM sources WHERE source_id = %s", (source_id,)
+            )
 
 
 async def _create_candidate(backend, *, source_id, now, instrument, offset_minutes=0):
@@ -199,7 +222,9 @@ async def test_terminal_decision_allows_an_empty_candidate(backend):
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_novel_decision_can_queue_historical_extraction(backend):
+async def test_novel_decision_can_queue_historical_extraction(
+    backend, created_source_ids
+):
     now = datetime.now(UTC)
     instrument = (await backend.instruments.get_all())[0]
     source, measurement = await _create_candidate(
@@ -224,6 +249,8 @@ async def test_novel_decision_can_queue_historical_extraction(backend):
         return
 
     result = await backend.unassigned_sources.decide(command)
+    if result.canonical_source_id is not None:
+        created_source_ids.append(result.canonical_source_id)
     assert result.historical_extraction_id is not None
     run = await storage.get_run(result.historical_extraction_id)
     assert run is not None
@@ -273,7 +300,9 @@ async def test_novel_decision_can_queue_historical_extraction(backend):
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
+async def test_map_photometry_retry_preserves_measurement_and_cutout(
+    backend, created_source_ids
+):
     fluxes = backend.fluxes
     if not isinstance(fluxes, PostgresFluxMeasurementStorage):
         pytest.skip("Requires a transactional map photometry writer")
@@ -281,6 +310,7 @@ async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
     now = datetime.now(UTC)
     instrument = (await backend.instruments.get_all())[0]
     source_id = await backend.sources.create(Source(ra=12.5, dec=-34.5))
+    created_source_ids.append(source_id)
     key = MapPhotometryKey(
         map_id=uuid4(),
         map_type="depth1_map",
