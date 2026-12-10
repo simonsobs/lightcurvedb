@@ -37,15 +37,23 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
 
 FLUX_INDEXES = f"""
 -- Forced photometry has one measurement per source and exposure. Detections have individual IDs.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_exposure
+CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_legacy_exposure
     ON flux_measurements (time, source_id, frequency, module)
-    WHERE assignment = {PhotometryAssignment.FORCED};
+    WHERE assignment = {PhotometryAssignment.FORCED} AND map_id IS NULL;
+
+DROP INDEX IF EXISTS idx_flux_exposure;
 
 CREATE INDEX IF NOT EXISTS idx_flux_measurements_time_source_id
     ON flux_measurements (source_id, time DESC);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_measurements_measurement_id
     ON flux_measurements (measurement_id, time);
+"""
+
+FLUX_MAP_PROVENANCE_INDEX = """
+CREATE INDEX IF NOT EXISTS idx_flux_source_map_product
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
+    WHERE map_id IS NOT NULL;
 """
 
 CUTOUT_SCHEMA = f"""

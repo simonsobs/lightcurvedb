@@ -16,6 +16,7 @@ from lightcurvedb.models import (
     UnassignedSource,
     UnassignedSourceNotFoundException,
 )
+from lightcurvedb.models.exceptions import HistoricalExtractionUnavailableError
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.review import decision_metadata
 from lightcurvedb.storage.sqlite.catalog_schema import SOURCE_CATALOG
@@ -137,6 +138,11 @@ class SQLiteUnassignedSourceStorage(SQLiteTable):
     async def decide(
         self, command: CandidateDecisionCommand
     ) -> CandidateReviewDecision:
+        if command.queue_historical_extraction:
+            raise HistoricalExtractionUnavailableError(
+                "Queuing historical extraction requires a PostgreSQL or TimescaleDB backend"
+            )
+
         async with self.connection.transaction() as db:
             source = await self.unmatched(command.source_id, command.expected_version)
             if command.outcome == "noise":
@@ -166,7 +172,11 @@ class SQLiteUnassignedSourceStorage(SQLiteTable):
             source.review_metadata = decision_metadata(command)
             self.update_row(source, "source_id")
         return CandidateReviewDecision(
-            source_id=source.source_id, outcome=command.outcome
+            source_id=source.source_id,
+            outcome=command.outcome,
+            canonical_source_id=source.source_id
+            if command.outcome != "noise"
+            else None,
         )
 
     async def delete(self, source_id: UUID) -> None:

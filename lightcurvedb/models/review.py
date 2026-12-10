@@ -35,9 +35,12 @@ class CandidateDecisionCommand(BaseModel):
     reviewer: str = Field(min_length=1, max_length=256)
     external_evidence: ExternalMatchEvidence | None = None
     novel_name: str | None = Field(default=None, min_length=1, max_length=256)
+    queue_historical_extraction: bool = False
 
     @model_validator(mode="after")
     def validate_outcome(self) -> "CandidateDecisionCommand":
+        if self.queue_historical_extraction and self.outcome != "novel":
+            raise ValueError("Historical extraction requires a novel source decision")
         if self.outcome == "external_match":
             if self.external_evidence is None:
                 raise ValueError("External matches require catalogue evidence")
@@ -65,6 +68,8 @@ class CandidateReviewDecision(BaseModel):
 
     source_id: UUID
     outcome: ReviewOutcome
+    canonical_source_id: UUID | None = None
+    historical_extraction_id: UUID | None = None
 
 
 class CandidateMergeCommand(BaseModel):

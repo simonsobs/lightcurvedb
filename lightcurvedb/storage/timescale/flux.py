@@ -8,7 +8,14 @@ from uuid import UUID
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
-from lightcurvedb.storage.timescale.schema import FLUX_INDEXES, FLUX_MEASUREMENTS_TABLE
+from lightcurvedb.storage.postgres.schema import (
+    FLUX_MAP_PROVENANCE_COLUMNS,
+)
+from lightcurvedb.storage.timescale.schema import (
+    FLUX_INDEXES,
+    FLUX_MAP_PROVENANCE_INDEX,
+    FLUX_MEASUREMENTS_TABLE,
+)
 
 
 class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
@@ -17,17 +24,25 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
     """
 
     async def setup(self) -> None:
-        await self.setup_schema(FLUX_MEASUREMENTS_TABLE, FLUX_INDEXES)
+        await self.setup_schema(
+            FLUX_MEASUREMENTS_TABLE,
+            FLUX_MAP_PROVENANCE_COLUMNS,
+            FLUX_INDEXES,
+            FLUX_MAP_PROVENANCE_INDEX,
+        )
 
     async def create(self, measurement: FluxMeasurement) -> UUID:
         """
         Insert a detection or upsert forced photometry under its existing exposure ID.
         """
+        if measurement.map_photometry_key is not None:
+            return await self.create_for_map(measurement)
+
         conflict = "ON CONFLICT (measurement_id, time) DO NOTHING"
         if measurement.assignment == PhotometryAssignment.FORCED:
             conflict = f"""
                 ON CONFLICT (time, frequency, module, source_id)
-                    WHERE assignment = {PhotometryAssignment.FORCED} DO UPDATE
+                    WHERE assignment = {PhotometryAssignment.FORCED} AND map_id IS NULL DO UPDATE
                 SET ra = EXCLUDED.ra,
                     dec = EXCLUDED.dec,
                     ra_uncertainty = EXCLUDED.ra_uncertainty,

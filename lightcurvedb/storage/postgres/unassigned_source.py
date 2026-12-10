@@ -18,6 +18,9 @@ from lightcurvedb.models.review import (
     CandidateReviewDecision,
     decision_metadata,
 )
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
 from lightcurvedb.storage.postgres.schema import SOURCES_TABLE
 from lightcurvedb.storage.postgres.unassigned_flux import move_candidate_observations
@@ -262,6 +265,7 @@ class PostgresUnassignedSourceStorage(
             span.set_attribute("unassigned_source.outcome", command.outcome)
 
             name = command.novel_name
+            historical_extraction_id = None
             review_metadata = None
             if command.external_evidence is not None:
                 name = command.external_evidence.identifier
@@ -302,6 +306,19 @@ class PostgresUnassignedSourceStorage(
                                 ),
                             )
 
+                        if command.queue_historical_extraction:
+                            historical_extraction_id = await PostgresHistoricalExtractionStorage.enqueue_with_cursor(
+                                cursor, source_id=command.source_id
+                            )
+                            review_metadata = json.dumps(
+                                {
+                                    "canonical_source_id": str(command.source_id),
+                                    "historical_extraction_id": str(
+                                        historical_extraction_id
+                                    ),
+                                }
+                            )
+
                         await cursor.execute(
                             update_source_query,
                             {
@@ -314,7 +331,12 @@ class PostgresUnassignedSourceStorage(
                         )
 
         return CandidateReviewDecision(
-            source_id=command.source_id, outcome=command.outcome
+            source_id=command.source_id,
+            outcome=command.outcome,
+            canonical_source_id=command.source_id
+            if command.outcome != "noise"
+            else None,
+            historical_extraction_id=historical_extraction_id,
         )
 
     @staticmethod

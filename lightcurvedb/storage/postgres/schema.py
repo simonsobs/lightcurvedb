@@ -93,6 +93,35 @@ CREATE INDEX IF NOT EXISTS idx_flux_time
     ON flux_measurements (time DESC);
 """
 
+HISTORICAL_EXTRACTION_RUNS_TABLE = """
+CREATE TABLE IF NOT EXISTS historical_extraction_runs (
+    extraction_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id UUID NOT NULL REFERENCES sources(source_id),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_historical_extraction_runs_status
+    ON historical_extraction_runs (status, created_at, extraction_id);
+"""
+
+FLUX_MAP_PROVENANCE_COLUMNS = """
+ALTER TABLE flux_measurements
+    ADD COLUMN IF NOT EXISTS map_id UUID,
+    ADD COLUMN IF NOT EXISTS map_type TEXT,
+    ADD COLUMN IF NOT EXISTS mapcat_catalog TEXT,
+    ADD COLUMN IF NOT EXISTS photometry_product TEXT;
+"""
+
+FLUX_MAP_PROVENANCE_UNIQUE_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_source_map_product
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
+    WHERE map_id IS NOT NULL;
+"""
+
 CUTOUT_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS cutouts (
     measurement_id UUID PRIMARY KEY REFERENCES flux_measurements(measurement_id),

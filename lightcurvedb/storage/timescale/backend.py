@@ -9,6 +9,9 @@ from opentelemetry import metrics, trace
 from psycopg_pool import AsyncConnectionPool
 
 from lightcurvedb.config import Settings
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.postgres.instrument import PostgresInstrumentStorage
 from lightcurvedb.storage.postgres.maps import PostgresMapStorage
 from lightcurvedb.storage.postgres.source import PostgresSourceStorage
@@ -58,6 +61,9 @@ async def generate_timescale_backend(
             meter=meter,
         ),
         unassigned_fluxes=unassigned_fluxes,
+        historical_extractions=PostgresHistoricalExtractionStorage(
+            pool, tracer=tracer, meter=meter
+        ),
     )
 
     if initialize:
