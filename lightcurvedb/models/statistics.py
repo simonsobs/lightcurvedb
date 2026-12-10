@@ -21,8 +21,9 @@ class SourceStatistics(BaseModel):
     min_flux: float
     max_flux: float
     mean_flux: float
-    stddev_flux: float
+    stddev_flux: float | None
     median_flux: float
 
-    weighted_mean_flux: float
-    weighted_error_on_mean_flux: float
+    weighted_mean_flux: float | None
+    weighted_error_on_mean_flux: float | None
+    variance_flux: float | None = None

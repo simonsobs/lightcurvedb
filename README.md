@@ -192,11 +192,12 @@ database. TimescaleDB applies the flag filter in its 1-, 7-, and 30-day
 continuous aggregates. The source-catalog median uses the filtered 30-day
 aggregate.
 
-Edits to already materialized measurements, including mask changes, become
+Historical uploads and edits to already materialized measurements become
 visible in the aggregates on refresh. The daily, weekly, and 30-day policies
-look back 3, 21, and 90 days respectively. For older edits, refresh the full
-affected buckets in each view. For example, to refresh the weekly bucket
-containing a measurement from January 15, run this outside a transaction.
+look back 3, 21, and 90 days respectively. After a backfill outside those windows,
+refresh the full affected buckets in each view. For example, to refresh the
+weekly bucket containing a measurement from January 15, run this outside a
+transaction.
 
 ```sql
 CALL refresh_continuous_aggregate(

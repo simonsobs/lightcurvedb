@@ -89,14 +89,14 @@ class PandasAnalysis(ProvidesAnalysis):
         valid_err = flux_err.notna()
 
         weights = 1.0 / (flux_err[valid_err] ** 2)
-        if weights.empty or weights.sum() == 0:
-            weighted_mean = float("nan")
-            weighted_error = float("nan")
-        else:
-            weighted_mean = (
-                flux[valid_err] / (flux_err[valid_err] ** 2)
-            ).sum() / weights.sum()
-            weighted_error = 1.0 / weights.sum() ** 0.5
+        weight_sum = weights.sum()
+        weighted_mean = weighted_error = None
+        if weight_sum:
+            weighted_mean = float((flux[valid_err] * weights).sum() / weight_sum)
+            weighted_error = float(1.0 / weight_sum**0.5)
+
+        variance = flux.var()
+        variance = None if pd.isna(variance) else float(variance)
 
         return SourceStatistics(
             source_id=source_id,
@@ -108,10 +108,11 @@ class PandasAnalysis(ProvidesAnalysis):
             min_flux=float(flux.min()),
             max_flux=float(flux.max()),
             mean_flux=float(flux.mean()),
-            stddev_flux=float(flux.std()),
+            stddev_flux=variance**0.5 if variance is not None else None,
             median_flux=float(flux.median()),
-            weighted_mean_flux=float(weighted_mean),
-            weighted_error_on_mean_flux=float(weighted_error),
+            weighted_mean_flux=weighted_mean,
+            weighted_error_on_mean_flux=weighted_error,
+            variance_flux=variance,
         )
 
     async def get_source_statistics_for_frequency(

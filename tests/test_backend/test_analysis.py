@@ -66,6 +66,20 @@ async def test_weighted_statistics(backend):
     assert stats.measurement_count == 5
     assert stats.min_flux == 10.0
     assert stats.max_flux == 10.0
+    assert stats.weighted_mean_flux == 10.0
+    assert stats.weighted_error_on_mean_flux == pytest.approx(2.0 / 5**0.5)
+    assert stats.variance_flux == 0.0
+
+    first = await backend.analysis.get_source_statistics_for_frequency_and_module(
+        source_id=source,
+        module="test-weighted",
+        frequency=999,
+        start_time=base_time,
+        end_time=base_time,
+    )
+    assert first.measurement_count == 1
+    assert first.variance_flux is None
+    assert first.stddev_flux is None
 
     # Batched median flux across all sources should agree with the per-source
     # statistics computed above.

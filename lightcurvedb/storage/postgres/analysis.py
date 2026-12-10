@@ -81,6 +81,7 @@ class PostgresAnalysisProvider(ProvidesAnalysis):
                 MAX(flux) as max_flux,
                 AVG(flux) as mean_flux,
                 STDDEV(flux) as stddev_flux,
+                VAR_SAMP(flux) as variance_flux,
                 PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY flux) as median_flux,
                 SUM(flux / NULLIF(POWER(flux_err, 2), 0)) /
                     NULLIF(SUM(1.0 / NULLIF(POWER(flux_err, 2), 0)), 0)
