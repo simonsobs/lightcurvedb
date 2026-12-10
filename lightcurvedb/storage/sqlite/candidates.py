@@ -9,6 +9,7 @@ from lightcurvedb.models import (
     CandidateMergeCommand,
     CandidateReviewConflictError,
     CandidateReviewDecision,
+    HistoricalExtractionUnavailableError,
     Source,
     UnassignedSourceNotFoundException,
 )
@@ -113,6 +114,11 @@ class SQLiteUnassignedSourceStorage(SQLiteTable):
     async def decide(
         self, command: CandidateDecisionCommand
     ) -> CandidateReviewDecision:
+        if command.queue_historical_extraction:
+            raise HistoricalExtractionUnavailableError(
+                "Queuing historical extraction requires a PostgreSQL or TimescaleDB backend"
+            )
+
         async with self.connection.transaction() as db:
             source = await self.unmatched(command.source_id, command.expected_version)
             if command.outcome == "noise":

@@ -38,6 +38,21 @@ CREATE INDEX IF NOT EXISTS idx_sources_position ON sources (ra, dec) WHERE ra IS
 CREATE INDEX IF NOT EXISTS idx_sources_review_status ON sources (status, last_seen DESC) WHERE status IS NOT NULL;
 """
 
+HISTORICAL_EXTRACTION_RUNS_TABLE = """
+CREATE TABLE IF NOT EXISTS historical_extraction_runs (
+    extraction_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id UUID NOT NULL REFERENCES sources(source_id),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_historical_extraction_runs_status
+    ON historical_extraction_runs (status, created_at, extraction_id);
+"""
+
 INSTRUMENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS instruments (
     frequency INTEGER NOT NULL,
@@ -56,6 +71,13 @@ OBSERVATION_ASSIGNMENT = (
 
 CATALOG_OBSERVATIONS = f"assignment IN {tuple(map(int, CATALOG_ASSIGNMENTS))}"
 REVIEW_OBSERVATIONS = f"assignment IN {tuple(map(int, REVIEW_ASSIGNMENTS))}"
+
+FLUX_MAP_PROVENANCE_COLUMNS = """
+    map_id UUID,
+    map_type TEXT,
+    mapcat_catalog TEXT,
+    photometry_product TEXT,
+"""
 
 FLUX_MEASUREMENTS_TABLE = f"""
 CREATE TABLE IF NOT EXISTS flux_measurements (
@@ -79,6 +101,7 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
     flags BIGINT NOT NULL DEFAULT 0,
     flag_overrides BIGINT NOT NULL DEFAULT 0,
     extra JSONB,
+    {FLUX_MAP_PROVENANCE_COLUMNS}
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
 )
@@ -103,6 +126,10 @@ CREATE INDEX IF NOT EXISTS idx_flux_source_id
 
 CREATE INDEX IF NOT EXISTS idx_flux_time
     ON flux_measurements (time DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_source_map_product
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
+    WHERE map_id IS NOT NULL;
 """
 
 CUTOUT_SCHEMA = f"""

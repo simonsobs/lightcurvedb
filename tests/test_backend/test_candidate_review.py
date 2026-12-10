@@ -1,15 +1,19 @@
 """Unassigned-source review workflow coverage for every backend."""
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
+from pydantic import ValidationError
 
 from lightcurvedb.models import (
     CandidateReviewConflictError,
     Cutout,
+    FluxMeasurement,
+    HistoricalExtractionUnavailableError,
     PhotometryAssignment,
     Source,
     SourceMetadata,
@@ -22,10 +26,14 @@ from lightcurvedb.models.exceptions import (
     UnassignedFluxMeasurementNotFoundException,
     UnassignedSourceNotFoundException,
 )
+from lightcurvedb.models.flux import MapPhotometryKey, MeasurementMetadata
 from lightcurvedb.models.review import (
     CandidateDecisionCommand,
     CandidateMergeCommand,
     ExternalMatchEvidence,
+)
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
 )
 
 
@@ -63,6 +71,248 @@ async def _create_candidate(backend, *, source_id, now, instrument):
         )
     )
     return await backend.unassigned_sources.get(source_id), measurement
+
+
+@pytest.mark.parametrize("outcome", ["noise", "external_match"])
+def test_only_novel_reviews_can_queue_extraction(outcome):
+    with pytest.raises(ValidationError, match="requires a novel source decision"):
+        CandidateDecisionCommand(
+            source_id=uuid4(),
+            expected_version=1,
+            outcome=outcome,
+            reviewer="test-reviewer",
+            queue_historical_extraction=True,
+        )
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_novel_decision_queues_extraction_for_original_source(backend):
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=now, instrument=instrument
+    )
+    command = CandidateDecisionCommand(
+        source_id=source.source_id,
+        expected_version=1,
+        outcome="novel",
+        reviewer="test-reviewer",
+        novel_name="Historical extraction target",
+        queue_historical_extraction=True,
+    )
+    storage = backend.historical_extractions
+
+    if storage is None:
+        with pytest.raises(HistoricalExtractionUnavailableError):
+            await backend.unassigned_sources.decide(command)
+        assert (await backend.unassigned_sources.get(source.source_id)).status == (
+            "unmatched"
+        )
+        return
+
+    decision = await backend.unassigned_sources.decide(command)
+    run = await storage.get_run(decision.historical_extraction_id)
+    assert run is not None
+    assert run.source_id == decision.source_id == source.source_id
+    assert run.status == "queued"
+    assert (await backend.fluxes.get(measurement.measurement_id)).assignment == (
+        PhotometryAssignment.ASSIGNED
+    )
+    reviewed = await backend.unassigned_sources.get(source.source_id)
+    assert reviewed.review_metadata["historical_extraction_id"] == str(
+        run.extraction_id
+    )
+
+    with pytest.raises(CandidateReviewConflictError):
+        await backend.unassigned_sources.decide(command)
+
+    claims = await asyncio.gather(
+        storage.update_status(run, "running"), storage.update_status(run, "running")
+    )
+    (running,) = [claim for claim in claims if claim is not None]
+    failed = await storage.update_status(running, "failed", last_error="Worker failed")
+    assert failed.last_error == "Worker failed"
+    queued_again = await storage.update_status(failed, "queued")
+    assert queued_again.last_error is None
+    retry = await storage.update_status(queued_again, "running")
+    assert await storage.update_status(running, "completed") is None
+    completed = await storage.update_status(retry, "completed")
+    assert completed.status == "completed"
+    assert await storage.get_run(run.extraction_id) == completed
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_historical_queue_failure_rolls_back_review(backend, monkeypatch):
+    storage = backend.historical_extractions
+    if storage is None:
+        pytest.skip("Requires a transactional backend")
+
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source, measurement = await _create_candidate(
+        backend, source_id=uuid4(), now=now, instrument=instrument
+    )
+    enqueue = PostgresHistoricalExtractionStorage.enqueue_with_cursor
+    extraction_id = None
+
+    async def fail_enqueue(cursor, *, source_id):
+        nonlocal extraction_id
+        extraction_id = await enqueue(cursor, source_id=source_id)
+        raise RuntimeError("simulated queue failure")
+
+    monkeypatch.setattr(
+        PostgresHistoricalExtractionStorage,
+        "enqueue_with_cursor",
+        staticmethod(fail_enqueue),
+    )
+    with pytest.raises(RuntimeError, match="simulated queue failure"):
+        await backend.unassigned_sources.decide(
+            CandidateDecisionCommand(
+                source_id=source.source_id,
+                expected_version=1,
+                outcome="novel",
+                reviewer="test-reviewer",
+                novel_name="Rolled back target",
+                queue_historical_extraction=True,
+            )
+        )
+
+    assert extraction_id is not None
+    assert await storage.get_run(extraction_id) is None
+    assert (
+        await backend.unassigned_sources.get(source.source_id)
+    ).status == "unmatched"
+    pending = await backend.unassigned_fluxes.get(measurement.measurement_id)
+    assert pending.assignment == PhotometryAssignment.UNASSIGNED
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_map_photometry_retry_preserves_measurement_and_cutout(backend):
+    if backend.historical_extractions is None:
+        pytest.skip("Requires a transactional map photometry writer")
+
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source_id = await backend.sources.create(Source(ra=12.5, dec=-34.5))
+    key = MapPhotometryKey(
+        map_id=uuid4(),
+        map_type="depth1_map",
+        mapcat_catalog="default",
+        photometry_product="forced",
+    )
+    measurement = FluxMeasurement(
+        measurement_id=uuid4(),
+        source_id=source_id,
+        frequency=instrument.frequency,
+        module=instrument.module,
+        time=now,
+        ra=12.5,
+        dec=-34.5,
+        ra_uncertainty=0.01,
+        dec_uncertainty=0.01,
+        flux=1.5,
+        flux_err=0.2,
+        extra=MeasurementMetadata(**key.model_dump(mode="json")),
+    )
+    retry = measurement.model_copy(
+        update={"measurement_id": uuid4(), "time": now + timedelta(seconds=1)}
+    )
+    cutout = Cutout(
+        time=now,
+        units="Jy",
+        data=[[1.5, 1e-80]],
+        frequency=measurement.frequency,
+        module=measurement.module,
+    )
+
+    fluxes = backend.fluxes
+    original_id, retry_id = await asyncio.gather(
+        fluxes.create_for_map(measurement, cutout=cutout),
+        fluxes.create_for_map(retry, cutout=cutout),
+    )
+
+    assert original_id == retry_id
+    (stored,) = await fluxes.get_all_for_source(source_id)
+    (stored_cutout,) = await backend.cutouts.retrieve_cutouts_for_source(source_id)
+    assert stored.map_photometry_key == key
+    assert stored.measurement_id == stored_cutout.measurement_id == original_id
+    assert stored.time == stored_cutout.time
+    assert stored_cutout.data == [[1.5, 0.0]]
+
+    other_key = key.model_copy(update={"photometry_product": "alternate"})
+    other_product = measurement.model_copy(
+        update={
+            "measurement_id": uuid4(),
+            "time": stored.time,
+            "extra": MeasurementMetadata(**other_key.model_dump(mode="json")),
+        }
+    )
+    other_id = await fluxes.create(other_product)
+    assert other_id == other_product.measurement_id
+    observations = await fluxes.get_all_for_source(source_id)
+    assert {
+        observation.measurement_id: observation.map_photometry_key
+        for observation in observations
+    } == {original_id: key, other_id: other_key}
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_map_photometry_reuses_forced_provenance_from_batch(backend):
+    if backend.historical_extractions is None:
+        pytest.skip("Requires a transactional map photometry writer")
+
+    now = datetime.now(UTC)
+    instrument = (await backend.instruments.get_all())[0]
+    source_id = await backend.sources.create(Source(ra=12.5, dec=-34.5))
+    extra = {
+        "map_id": uuid4().hex.upper(),
+        "map_type": "depth1_map",
+        "mapcat_catalog": " default ",
+        "photometry_product": "forced",
+    }
+    legacy = FluxMeasurement(
+        measurement_id=uuid4(),
+        source_id=source_id,
+        frequency=instrument.frequency,
+        module=instrument.module,
+        time=now,
+        ra=12.5,
+        dec=-34.5,
+        ra_uncertainty=0.01,
+        dec_uncertainty=0.01,
+        flux=1.5,
+        flux_err=0.2,
+        extra=MeasurementMetadata(**extra),
+    )
+    malformed = legacy.model_copy(
+        update={
+            "measurement_id": uuid4(),
+            "time": now - timedelta(seconds=2),
+            "extra": MeasurementMetadata(**{**extra, "map_id": "invalid"}),
+        }
+    )
+    detection = legacy.model_copy(
+        update={
+            "measurement_id": uuid4(),
+            "time": now - timedelta(seconds=1),
+            "assignment": PhotometryAssignment.UNASSIGNED,
+        }
+    )
+    fluxes = backend.fluxes
+    await fluxes.create_batch([malformed, detection, legacy], bulk_insert_mode="json")
+
+    key = MapPhotometryKey.model_validate(extra)
+    retry = legacy.model_copy(
+        update={
+            "measurement_id": uuid4(),
+            "extra": MeasurementMetadata(**key.model_dump(mode="json")),
+        }
+    )
+    assert await fluxes.create_for_map(retry) == legacy.measurement_id
+    assert {
+        observation.measurement_id
+        for observation in await fluxes.get_all_for_source(source_id)
+    } == {malformed.measurement_id, legacy.measurement_id}
 
 
 @pytest.mark.asyncio(loop_scope="session")

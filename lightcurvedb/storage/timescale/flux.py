@@ -9,7 +9,11 @@ from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
 from lightcurvedb.storage.postgres.schema import FLUX_REVIEW_TRIGGER
-from lightcurvedb.storage.timescale.schema import FLUX_INDEXES, FLUX_MEASUREMENTS_TABLE
+from lightcurvedb.storage.timescale.schema import (
+    FLUX_INDEXES,
+    FLUX_MEASUREMENTS_TABLE,
+    FORCED_EXPOSURE_WITHOUT_MAP,
+)
 
 
 class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
@@ -26,11 +30,17 @@ class TimescaleFluxMeasurementStorage(PostgresFluxMeasurementStorage):
         """
         Insert a detection or upsert forced photometry under its existing exposure ID.
         """
+        if (
+            measurement.assignment == PhotometryAssignment.FORCED
+            and measurement.map_photometry_key is not None
+        ):
+            return await self.create_for_map(measurement)
+
         conflict = "ON CONFLICT (measurement_id, time) DO NOTHING"
         if measurement.assignment == PhotometryAssignment.FORCED:
             conflict = f"""
                 ON CONFLICT (time, frequency, module, source_id)
-                    WHERE assignment = {PhotometryAssignment.FORCED} DO UPDATE
+                    WHERE {FORCED_EXPOSURE_WITHOUT_MAP} DO UPDATE
                 SET ra = EXCLUDED.ra,
                     dec = EXCLUDED.dec,
                     ra_uncertainty = EXCLUDED.ra_uncertainty,

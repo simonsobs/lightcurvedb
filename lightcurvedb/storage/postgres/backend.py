@@ -12,6 +12,9 @@ from lightcurvedb.config import Settings
 from lightcurvedb.storage.postgres.analysis import PostgresAnalysisProvider
 from lightcurvedb.storage.postgres.cutout import PostgresCutoutStorage
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.postgres.instrument import PostgresInstrumentStorage
 from lightcurvedb.storage.postgres.lightcurves import PostgresLightcurveProvider
 from lightcurvedb.storage.postgres.maps import PostgresMapStorage
@@ -58,6 +61,9 @@ async def generate_postgres_backend(
             meter=meter,
         ),
         unassigned_fluxes=unassigned_fluxes,
+        historical_extractions=PostgresHistoricalExtractionStorage(
+            pool, tracer=tracer, meter=meter
+        ),
     )
 
     if initialize:

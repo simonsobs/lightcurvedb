@@ -1,6 +1,7 @@
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.storage.postgres.schema import (
     CATALOG_OBSERVATIONS,
+    FLUX_MAP_PROVENANCE_COLUMNS,
     OBSERVATION_ASSIGNMENT,
 )
 
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
     flags BIGINT NOT NULL DEFAULT 0,
     flag_overrides BIGINT NOT NULL DEFAULT 0,
     extra JSONB,
+    {FLUX_MAP_PROVENANCE_COLUMNS}
 
     FOREIGN KEY (frequency, module) REFERENCES instruments(frequency, module)
 ) with (
@@ -35,17 +37,25 @@ CREATE TABLE IF NOT EXISTS flux_measurements (
 );
 """
 
+FORCED_EXPOSURE_WITHOUT_MAP = (
+    f"assignment = {PhotometryAssignment.FORCED} AND map_id IS NULL"
+)
+
 FLUX_INDEXES = f"""
--- Forced photometry has one measurement per source and exposure. Detections have individual IDs.
+-- Forced photometry without a dedicated map key has one measurement per source and exposure.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_exposure
     ON flux_measurements (time, source_id, frequency, module)
-    WHERE assignment = {PhotometryAssignment.FORCED};
+    WHERE {FORCED_EXPOSURE_WITHOUT_MAP};
 
 CREATE INDEX IF NOT EXISTS idx_flux_measurements_time_source_id
     ON flux_measurements (source_id, time DESC);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_flux_measurements_measurement_id
     ON flux_measurements (measurement_id, time);
+
+CREATE INDEX IF NOT EXISTS idx_flux_source_map_product
+    ON flux_measurements (source_id, mapcat_catalog, photometry_product, map_type, map_id)
+    WHERE map_id IS NOT NULL;
 """
 
 CUTOUT_SCHEMA = f"""

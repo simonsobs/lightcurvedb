@@ -18,6 +18,9 @@ from lightcurvedb.models.review import (
     CandidateReviewDecision,
     decision_metadata,
 )
+from lightcurvedb.storage.postgres.historical_extraction import (
+    PostgresHistoricalExtractionStorage,
+)
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
 from lightcurvedb.storage.postgres.schema import REVIEW_OBSERVATIONS, SOURCES_TABLE
 from lightcurvedb.storage.postgres.source import source_parameters
@@ -198,7 +201,7 @@ class PostgresUnassignedSourceStorage(
         Record one terminal source decision in a single transaction.
         """
         locked_source_query = """
-            SELECT status, version
+            SELECT status, version, ra, dec
             FROM sources
             WHERE source_id = %(source_id)s AND status IS NOT NULL
             FOR UPDATE
@@ -217,10 +220,9 @@ class PostgresUnassignedSourceStorage(
             span.set_attribute("unassigned_source.outcome", command.outcome)
 
             name = command.novel_name
-            review_metadata = None
             if command.external_evidence is not None:
                 name = command.external_evidence.identifier
-                review_metadata = json.dumps(decision_metadata(command))
+            historical_extraction_id = None
 
             async with self.pool.connection() as connection:
                 async with connection.transaction():
@@ -242,6 +244,13 @@ class PostgresUnassignedSourceStorage(
                             command.expected_version,
                         )
 
+                        if command.queue_historical_extraction and (
+                            source["ra"] is None or source["dec"] is None
+                        ):
+                            raise CandidateReviewConflictError(
+                                "Historical extraction requires a fixed source position"
+                            )
+
                         assignment = (
                             PhotometryAssignment.NOISE
                             if command.outcome == "noise"
@@ -257,6 +266,14 @@ class PostgresUnassignedSourceStorage(
                                 ),
                             )
 
+                        if command.queue_historical_extraction:
+                            historical_extraction_id = await PostgresHistoricalExtractionStorage.enqueue_with_cursor(
+                                cursor, source_id=command.source_id
+                            )
+
+                        review_metadata = decision_metadata(
+                            command, historical_extraction_id=historical_extraction_id
+                        )
                         await cursor.execute(
                             update_source_query,
                             {
@@ -264,12 +281,18 @@ class PostgresUnassignedSourceStorage(
                                 "outcome": command.outcome,
                                 "name": name,
                                 "reviewer": command.reviewer,
-                                "review_metadata": review_metadata,
+                                "review_metadata": (
+                                    json.dumps(review_metadata)
+                                    if review_metadata is not None
+                                    else None
+                                ),
                             },
                         )
 
         return CandidateReviewDecision(
-            source_id=command.source_id, outcome=command.outcome
+            source_id=command.source_id,
+            outcome=command.outcome,
+            historical_extraction_id=historical_extraction_id,
         )
 
     @staticmethod

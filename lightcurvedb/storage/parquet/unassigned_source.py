@@ -12,7 +12,10 @@ import pandas as pd
 import pyarrow.compute as pc
 
 from lightcurvedb.models import CandidateReviewConflictError, Source
-from lightcurvedb.models.exceptions import UnassignedSourceNotFoundException
+from lightcurvedb.models.exceptions import (
+    HistoricalExtractionUnavailableError,
+    UnassignedSourceNotFoundException,
+)
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.review import (
     CandidateDecisionCommand,
@@ -139,6 +142,11 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         self, command: CandidateDecisionCommand
     ) -> CandidateReviewDecision:
         """Record the decision and assign accepted observations to a catalog source."""
+        if command.queue_historical_extraction:
+            raise HistoricalExtractionUnavailableError(
+                "Queuing historical extraction requires a PostgreSQL or TimescaleDB backend"
+            )
+
         source = await self.unmatched(command.source_id, command.expected_version)
         frame = await self.review_frame(source.source_id)
         row = frame.reset_index().to_dict("records")[0]

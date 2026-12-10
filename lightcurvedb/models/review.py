@@ -6,7 +6,13 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 ReviewOutcome = Literal["external_match", "novel", "noise"]
 
@@ -35,9 +41,13 @@ class CandidateDecisionCommand(BaseModel):
     reviewer: str = Field(min_length=1, max_length=256)
     external_evidence: ExternalMatchEvidence | None = None
     novel_name: str | None = Field(default=None, min_length=1, max_length=256)
+    queue_historical_extraction: bool = False
 
     @model_validator(mode="after")
     def validate_outcome(self) -> "CandidateDecisionCommand":
+        if self.queue_historical_extraction and self.outcome != "novel":
+            raise ValueError("Historical extraction requires a novel source decision")
+
         if self.outcome == "external_match":
             if self.external_evidence is None:
                 raise ValueError("External matches require catalogue evidence")
@@ -65,6 +75,14 @@ class CandidateReviewDecision(BaseModel):
 
     source_id: UUID
     outcome: ReviewOutcome
+    historical_extraction_id: UUID | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_decision(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.historical_extraction_id is None:
+            data.pop("historical_extraction_id", None)
+        return data
 
 
 class CandidateMergeCommand(BaseModel):
@@ -88,11 +106,14 @@ class CandidateMerge(BaseModel):
     target_source_id: UUID
 
 
-def decision_metadata(command: CandidateDecisionCommand) -> dict[str, Any] | None:
+def decision_metadata(
+    command: CandidateDecisionCommand, *, historical_extraction_id: UUID | None = None
+) -> dict[str, Any] | None:
     """
-    Serialize the catalog evidence retained with an external match.
+    Serialize catalog evidence or the historical extraction ID.
     """
-    if command.external_evidence is None:
-        return None
-
-    return {"external_evidence": command.external_evidence.model_dump(mode="json")}
+    if command.external_evidence is not None:
+        return {"external_evidence": command.external_evidence.model_dump(mode="json")}
+    if historical_extraction_id is not None:
+        return {"historical_extraction_id": str(historical_extraction_id)}
+    return None

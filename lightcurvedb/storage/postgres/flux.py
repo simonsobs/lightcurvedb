@@ -9,6 +9,7 @@ from io import BytesIO, StringIO
 from typing import Literal
 from uuid import UUID
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pydantic
@@ -18,8 +19,10 @@ from psycopg.rows import class_row
 from uuid_extensions import uuid7
 
 from lightcurvedb.config import settings
+from lightcurvedb.models.cutout import Cutout
 from lightcurvedb.models.flags import CATALOG_ASSIGNMENTS, PhotometryAssignment
-from lightcurvedb.models.flux import FluxMeasurement
+from lightcurvedb.models.flux import FluxMeasurement, MapPhotometryKey
+from lightcurvedb.storage.postgres.cutout import INSERT_CUTOUT
 from lightcurvedb.storage.postgres.pooler import PostgresPoolUser
 from lightcurvedb.storage.postgres.schema import (
     CATALOG_OBSERVATIONS,
@@ -62,6 +65,11 @@ class PostgresFluxMeasurementStorage(
         """
         Insert single measurement.
         """
+        if (
+            measurement.assignment == PhotometryAssignment.FORCED
+            and measurement.map_photometry_key is not None
+        ):
+            return await self.create_for_map(measurement)
 
         query = """
             INSERT INTO flux_measurements (
@@ -91,6 +99,98 @@ class PostgresFluxMeasurementStorage(
                 if row is None:
                     raise ValueError("INSERT RETURNING measurement_id returned no row")
                 return row[0]
+
+    async def create_for_map(
+        self, measurement: FluxMeasurement, *, cutout: Cutout | None = None
+    ) -> UUID:
+        """Insert forced photometry and its cutout once for a source and map product."""
+        if measurement.assignment != PhotometryAssignment.FORCED:
+            raise ValueError("The map photometry writer requires forced photometry")
+
+        key = measurement.map_photometry_key
+        if key is None:
+            raise ValueError("Complete map photometry provenance is required")
+
+        identity = {
+            "source_id": measurement.source_id,
+            "assignment": measurement.assignment,
+            **key.model_dump(),
+        }
+        lock_key = json.dumps([str(measurement.source_id), key.model_dump(mode="json")])
+        async with self.cursor() as cur, cur.connection.transaction():
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"map_photometry:{lock_key}",),
+            )
+            await cur.execute(
+                """
+                SELECT measurement_id FROM flux_measurements
+                WHERE source_id = %(source_id)s AND assignment = %(assignment)s
+                    AND mapcat_catalog = %(mapcat_catalog)s
+                    AND photometry_product = %(photometry_product)s
+                    AND map_type = %(map_type)s AND map_id = %(map_id)s
+                """,
+                identity,
+            )
+            existing = await cur.fetchone()
+            if existing is not None:
+                return existing[0]
+
+            await cur.execute(
+                """
+                SELECT measurement_id, extra FROM flux_measurements
+                WHERE source_id = %(source_id)s AND assignment = %(assignment)s
+                    AND map_id IS NULL AND extra->>'map_type' = %(map_type)s
+                    AND extra ?& ARRAY['map_id', 'mapcat_catalog', 'photometry_product']
+                ORDER BY time, measurement_id
+                """,
+                identity,
+            )
+            async for measurement_id, extra in cur:
+                try:
+                    existing_key = MapPhotometryKey.model_validate(extra)
+                except pydantic.ValidationError:
+                    continue
+                if existing_key == key:
+                    return measurement_id
+
+            params = measurement.model_dump()
+            extra = measurement.extra.model_dump_json(
+                exclude=set(MapPhotometryKey.model_fields)
+            )
+            await cur.execute(
+                """
+                INSERT INTO flux_measurements (
+                    measurement_id, frequency, module, source_id, time, ra, dec,
+                    ra_uncertainty, dec_uncertainty, flux, flux_err, extra, flags,
+                    flag_overrides, assignment, map_id, map_type, mapcat_catalog,
+                    photometry_product
+                ) VALUES (
+                    %(measurement_id)s, %(frequency)s, %(module)s, %(source_id)s,
+                    %(time)s, %(ra)s, %(dec)s, %(ra_uncertainty)s, %(dec_uncertainty)s,
+                    %(flux)s, %(flux_err)s, %(extra)s, %(flags)s, %(flag_overrides)s,
+                    %(assignment)s, %(map_id)s, %(map_type)s, %(mapcat_catalog)s,
+                    %(photometry_product)s
+                )
+                """,
+                {**params, **identity, "extra": extra},
+            )
+            if cutout is not None:
+                await cur.execute(
+                    INSERT_CUTOUT,
+                    {
+                        **cutout.model_dump(),
+                        # PostgreSQL REAL rejects float64 values that round to zero.
+                        "data": np.asarray(cutout.data, dtype=np.float32).tolist(),
+                        "measurement_id": measurement.measurement_id,
+                        "source_id": measurement.source_id,
+                        "time": measurement.time,
+                        "frequency": measurement.frequency,
+                        "module": measurement.module,
+                        "assignment": measurement.assignment,
+                    },
+                )
+        return measurement.measurement_id
 
     async def create_batch(
         self,
