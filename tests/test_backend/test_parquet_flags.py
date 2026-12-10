@@ -98,9 +98,10 @@ async def test_pending_flux_and_cutout_move_to_target_files(tmp_path, measuremen
 async def test_uploaded_photometry_metadata_survives_source_reads(tmp_path):
     backend = await generate_pandas_backend(tmp_path)
     source_id = uuid4()
+    map_id = str(uuid4())
     metadata = [
-        {"flags": ["wide_fit"], "fit": {"weights": [1.0, 2.0]}},
-        {"flags": None, "fit": {"weights": [3.0]}},
+        {"flags": ["wide_fit"], "fit": {"weights": [1.0, 2.0]}, "map_id": map_id},
+        {"flags": None, "fit": {"weights": [3.0]}, "map_id": None},
     ]
     rows = [
         {
@@ -126,7 +127,7 @@ async def test_uploaded_photometry_metadata_survives_source_reads(tmp_path):
     await backend.fluxes.ingest_dataframe(upload)
 
     measurements = await backend.fluxes.get_all_for_source(source_id)
-    assert [row.extra.model_dump() for row in measurements] == metadata
+    assert [row.extra.model_dump(mode="json") for row in measurements] == metadata
     curve = await backend.lightcurves.get_frequency_lightcurve(source_id, 90)
-    assert curve.extra == metadata
+    assert curve.model_dump(mode="json")["extra"] == metadata
     assert curve.measurement_id == [row.measurement_id for row in measurements]
