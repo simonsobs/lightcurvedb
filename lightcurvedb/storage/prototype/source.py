@@ -1,4 +1,5 @@
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -15,6 +16,10 @@ class ProvidesSourceStorage(Protocol):
         """
         Set up the source storage system (e.g. create the tables).
         """
+
+    async def export_sqlite(self, path: Path) -> None:
+        """Write the source catalog to a new or empty SQLite file."""
+        ...
 
     async def create(self, source: Source) -> UUID:
         """

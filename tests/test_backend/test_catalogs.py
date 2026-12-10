@@ -4,7 +4,8 @@ import asyncio
 import math
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from threading import Event
 from uuid import UUID, uuid4
 
 import pandas as pd
@@ -16,7 +17,7 @@ from psycopg.conninfo import make_conninfo
 from pydantic import ValidationError
 
 from lightcurvedb.cli.setup import setup_database
-from lightcurvedb.config import Settings
+from lightcurvedb.config import Settings, get_backend
 from lightcurvedb.models import Cutout
 from lightcurvedb.models.exceptions import CatalogConflict, CatalogNotFound
 from lightcurvedb.models.mapcat import (
@@ -42,6 +43,7 @@ from lightcurvedb.models.source_catalog import (
     EphemerisPoint,
     SolarSystemObject,
 )
+from lightcurvedb.storage.parquet import source as parquet_sources
 from lightcurvedb.storage.parquet.maps import PandasMapStorage
 from lightcurvedb.storage.parquet.source import PandasSourceStorage
 
@@ -60,6 +62,213 @@ catalog_backends = pytest.mark.parametrize(
 @pytest.fixture(autouse=True)
 def setup_test_data():
     """Each example starts with an empty database."""
+
+
+async def test_export_sqlite_catalog(backend, tmp_path):
+    sources = backend.sources
+    time = datetime(2025, 2, 1, 2, 3, 4, 567890, tzinfo=timezone(timedelta(hours=5)))
+    target = Source(
+        ra=359,
+        dec=5,
+        monitored=True,
+        extra={"reference_name": "ACT"},
+        properties={"median_flux": {"i1_90": 10}},
+        first_seen=time,
+        last_seen=time,
+        status="novel",
+        version=1,
+        review_metadata={"notes": ["confirmed"]},
+    )
+    await sources.create(target)
+    obj = await sources.create_sso(SolarSystemObject(name="Vesta", pointing=True))
+    point = await sources.save_ephemeris(
+        {"sso_id": obj.sso_id, "time": time, "ra_deg": 350, "dec_deg": -12}
+    )
+    service = await sources.create_service(
+        AstroqueryService(name="VizieR export", config={"columns": ["RAJ2000"]})
+    )
+
+    path = tmp_path / "socat.sqlite"
+    await sources.export_sqlite(path)
+
+    with closing(sqlite3.connect(path)) as db:
+        assert {
+            name
+            for (name,) in db.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'"
+            )
+        } == {"sources", "solarsystem_objects", "moving_sources", "astroquery_services"}
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    settings = Settings(backend_type="sqlite", sqlite_path=path)
+    async with get_backend(settings, initialize=False) as export:
+        assert await export.sources.get(target.source_id) == target
+        assert await export.sources.find_ssos(sso_id=obj.sso_id) == [obj]
+        assert await export.sources.points(sso_id=obj.sso_id, start=time, end=time) == [
+            point
+        ]
+        assert await export.sources.find_services(service_id=service.service_id) == [
+            service
+        ]
+
+
+async def test_parquet_export_waits_for_sso_removal(tmp_path, monkeypatch):
+    sources = PandasSourceStorage(tmp_path / "sources.parquet")
+    await sources.setup()
+    obj = await sources.create_sso(SolarSystemObject(name="Vesta"))
+    await sources.save_ephemeris(
+        {"sso_id": obj.sso_id, "time": datetime.now(UTC), "ra_deg": 350, "dec_deg": -12}
+    )
+    await sources.create(Source(source_id=obj.sso_id, ra=12, dec=9))
+
+    ephemeris_deleted = asyncio.Event()
+    finish_delete = asyncio.Event()
+    read_frame = parquet_sources.read_frame
+
+    async def pause_before_clearing_coordinates(path, **kwargs):
+        if path == sources.path:
+            ephemeris_deleted.set()
+            await finish_delete.wait()
+        return await read_frame(path, **kwargs)
+
+    monkeypatch.setattr(
+        parquet_sources, "read_frame", pause_before_clearing_coordinates
+    )
+    path = tmp_path / "socat.sqlite"
+    reader = PandasSourceStorage(sources.path)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(sources.delete_sso(obj.sso_id))
+        await ephemeris_deleted.wait()
+        exporting = tasks.create_task(reader.export_sqlite(path))
+        try:
+            done, _ = await asyncio.wait({exporting}, timeout=0.1)
+            assert not done
+        finally:
+            finish_delete.set()
+
+    settings = Settings(backend_type="sqlite", sqlite_path=path)
+    async with get_backend(settings, initialize=False) as export:
+        assert await export.sources.find_ssos(sso_id=obj.sso_id) == []
+        assert await export.sources.points(sso_id=obj.sso_id) == []
+        source = await export.sources.get(obj.sso_id)
+        assert (source.ra, source.dec) == (None, None)
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "write_failure"])
+async def test_parquet_export_recovers_interrupted_sso_removal(
+    tmp_path, monkeypatch, interruption
+):
+    sources = PandasSourceStorage(tmp_path / "sources.parquet")
+    await sources.setup()
+    obj = await sources.create_sso(SolarSystemObject(name="Vesta"))
+    await sources.save_ephemeris(
+        {"sso_id": obj.sso_id, "time": datetime.now(UTC), "ra_deg": 350, "dec_deg": -12}
+    )
+    await sources.create(Source(source_id=obj.sso_id, ra=12, dec=9))
+
+    with monkeypatch.context() as patch:
+        if interruption == "cancel":
+            ephemeris_deleted = asyncio.Event()
+            read_frame = parquet_sources.read_frame
+
+            async def pause_before_clearing_coordinates(path, **kwargs):
+                if path == sources.path:
+                    ephemeris_deleted.set()
+                    await asyncio.Future()
+                return await read_frame(path, **kwargs)
+
+            patch.setattr(
+                parquet_sources, "read_frame", pause_before_clearing_coordinates
+            )
+            async with asyncio.TaskGroup() as tasks:
+                removing = tasks.create_task(sources.delete_sso(obj.sso_id))
+                await ephemeris_deleted.wait()
+                removing.cancel()
+            assert removing.cancelled()
+        else:
+            to_parquet = pd.DataFrame.to_parquet
+
+            def fail_during_ephemeris_write(frame, destination, **kwargs):
+                if "ephem_id" in frame.columns:
+                    destination.write(b"partial Parquet file")
+                    raise OSError("ephemeris write failed")
+                return to_parquet(frame, destination, **kwargs)
+
+            patch.setattr(pd.DataFrame, "to_parquet", fail_during_ephemeris_write)
+            with pytest.raises(OSError, match="ephemeris write failed"):
+                await sources.delete_sso(obj.sso_id)
+
+    assert await sources.find_ssos(sso_id=obj.sso_id) == []
+    reader = PandasSourceStorage(sources.path)
+    path = tmp_path / "socat.sqlite"
+    with pytest.raises(CatalogConflict, match=str(obj.sso_id)):
+        await reader.export_sqlite(path)
+    assert not path.exists()
+
+    await reader.delete_sso(obj.sso_id)
+    with pytest.raises(CatalogNotFound, match=str(obj.sso_id)):
+        await reader.delete_sso(obj.sso_id)
+    await reader.delete_sso(obj.sso_id, missing_ok=True)
+    await reader.export_sqlite(path)
+
+    settings = Settings(backend_type="sqlite", sqlite_path=path)
+    async with get_backend(settings, initialize=False) as export:
+        assert await export.sources.find_ssos(sso_id=obj.sso_id) == []
+        assert await export.sources.points(sso_id=obj.sso_id) == []
+        source = await export.sources.get(obj.sso_id)
+        assert (source.ra, source.dec) == (None, None)
+
+
+async def test_parquet_export_reports_catalog_rewrite_during_read(
+    tmp_path, monkeypatch
+):
+    sources = PandasSourceStorage(tmp_path / "sources.parquet")
+    await sources.setup()
+    open_parquet = parquet_sources.pq.ParquetFile
+
+    def open_during_rewrite(path):
+        path.write_bytes(b"")
+        return open_parquet(path)
+
+    monkeypatch.setattr(parquet_sources.pq, "ParquetFile", open_during_rewrite)
+    with pytest.raises(CatalogConflict, match="changed during export"):
+        await sources.export_sqlite(tmp_path / "socat.sqlite")
+
+
+async def test_parquet_export_reads_committed_catalog_during_write(
+    tmp_path, monkeypatch
+):
+    sources = PandasSourceStorage(tmp_path / "sources.parquet")
+    await sources.setup()
+    committed = Source(ra=12, dec=9)
+    await sources.create(committed)
+
+    loop = asyncio.get_running_loop()
+    write_started = asyncio.Event()
+    finish_write = Event()
+    open_writer = parquet_sources.pq.ParquetWriter.__init__
+
+    def pause_after_opening(writer, *args, **kwargs):
+        open_writer(writer, *args, **kwargs)
+        loop.call_soon_threadsafe(write_started.set)
+        if not finish_write.wait(timeout=10):
+            raise TimeoutError("Timed out waiting for the catalog export")
+
+    monkeypatch.setattr(
+        parquet_sources.pq.ParquetWriter, "__init__", pause_after_opening
+    )
+    path = tmp_path / "socat.sqlite"
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(sources.create(Source(ra=23, dec=13)))
+        try:
+            await asyncio.wait_for(write_started.wait(), timeout=5)
+            await sources.export_sqlite(path)
+        finally:
+            finish_write.set()
+
+    settings = Settings(backend_type="sqlite", sqlite_path=path)
+    async with get_backend(settings, initialize=False) as export:
+        assert await export.sources.get_all() == [committed]
 
 
 async def test_parquet_source_uses_configured_file(tmp_path):
@@ -92,6 +301,13 @@ async def test_parquet_nullable_flux_and_metadata(tmp_path):
     with pytest.raises(ValueError):
         await sources.update(invalid)
     assert (await sources.get(measured.source_id)).properties is None
+
+    path = tmp_path / "socat.sqlite"
+    await sources.export_sqlite(path)
+    settings = Settings(backend_type="sqlite", sqlite_path=path)
+    async with get_backend(settings, initialize=False) as exported:
+        assert math.isnan((await exported.sources.get(measured.source_id)).flux_mjy)
+        assert (await exported.sources.get(missing.source_id)).flux_mjy is None
 
 
 async def test_parquet_unclassified_cutouts_keep_their_source(tmp_path):

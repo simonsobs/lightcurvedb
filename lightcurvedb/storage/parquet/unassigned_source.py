@@ -31,7 +31,7 @@ from lightcurvedb.storage.parquet.observations import (
     write_observations,
 )
 from lightcurvedb.storage.parquet.source import source_row, sources_from_frame
-from lightcurvedb.storage.parquet.table import read_frame, save_rows
+from lightcurvedb.storage.parquet.table import read_frame, replace_parquet, save_rows
 from lightcurvedb.storage.parquet.unassigned_flux import (
     PandasUnassignedFluxMeasurementStorage,
 )
@@ -94,7 +94,7 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
 
         frame = await self.review_frame(source.source_id)
         row = frame.reset_index().to_dict("records")[0] | review_fields(source)
-        await save_rows(self.path, [row], replace=True)
+        await save_rows(self.path, [row], replace=True, atomic=True)
 
     async def unmatched(self, source_id: UUID, version: int | None = None) -> Source:
         """Load a candidate for review and check its expected version."""
@@ -175,7 +175,9 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         source.reviewed_by = command.reviewer
         source.reviewed_at = datetime.now(UTC)
         source.review_metadata = decision_metadata(command)
-        await save_rows(self.path, [row | review_fields(source)], replace=True)
+        await save_rows(
+            self.path, [row | review_fields(source)], replace=True, atomic=True
+        )
 
         return CandidateReviewDecision(
             source_id=source.source_id, outcome=command.outcome
@@ -223,4 +225,4 @@ class PandasUnassignedSourceStorage(ProvidesUnassignedSourceStorage):
         for field in REVIEW_FIELDS:
             table.at[key, field] = None
 
-        await to_thread(table.to_parquet, self.path)
+        await to_thread(replace_parquet, table, self.path, index=True)

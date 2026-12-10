@@ -1,14 +1,20 @@
 """Single-writer Parquet storage for sources, ephemerides and catalog services."""
 
+import fcntl
 import json
-from asyncio import to_thread
-from collections.abc import Sequence
+import os
+from asyncio import sleep, to_thread
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import pandas as pd
 import pyarrow.compute as pc
+import pyarrow.parquet as pq
+from asyncer import asyncify
+from pyarrow import ArrowException
 
 from lightcurvedb.models import Source
 from lightcurvedb.models.exceptions import (
@@ -28,8 +34,10 @@ from lightcurvedb.storage.parquet.observations import has_observations
 from lightcurvedb.storage.parquet.table import (
     catalog_paths,
     delete_rows,
+    delete_rows_sync,
     query_tables,
     read_frame,
+    replace_parquet,
     save_rows,
     setup_table,
 )
@@ -42,6 +50,14 @@ from lightcurvedb.storage.source_queries import (
     source_record,
     updated_ephemeris,
 )
+from lightcurvedb.storage.sqlite.catalog_export import (
+    CATALOG_BATCH_SIZE,
+    CATALOG_COLUMNS,
+    insert_catalog_rows,
+    sqlite_catalog_file,
+)
+
+PENDING_SSO_REMOVAL = ".pending-sso-removal-"
 
 
 def source_row(source: Source) -> dict[str, Any]:
@@ -84,6 +100,54 @@ def service_row(service: AstroqueryService) -> dict[str, Any]:
     return row
 
 
+@asynccontextmanager
+async def source_catalog_lock(directory: Path, mode: int) -> AsyncIterator[None]:
+    """Coordinate catalog exports with multi-file changes in other processes."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        while True:
+            try:
+                fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await sleep(0.01)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@asyncify
+def write_catalog_export(paths: Mapping[str, Path], path: Path) -> None:
+    """Copy the catalog in batches and detect concurrent single-file writes."""
+    versions = catalog_file_versions(paths)
+    conflict = "The Parquet source catalog changed during export"
+    with sqlite_catalog_file(path) as destination:
+        try:
+            for table, columns in CATALOG_COLUMNS.items():
+                with pq.ParquetFile(paths[table]) as source:
+                    for batch in source.iter_batches(
+                        batch_size=CATALOG_BATCH_SIZE, columns=columns
+                    ):
+                        rows = (
+                            tuple(row[column] for column in columns)
+                            for row in batch.to_pylist()
+                        )
+                        insert_catalog_rows(destination, table, rows)
+        except (ArrowException, OSError) as error:
+            if catalog_file_versions(paths) != versions:
+                raise CatalogConflict(conflict) from error
+            raise
+
+        if catalog_file_versions(paths) != versions:
+            raise CatalogConflict(conflict)
+
+
+def catalog_file_versions(paths: Mapping[str, Path]) -> list[tuple[int, int, int]]:
+    """Identify in-place writes and replacements without using access times."""
+    stats = (file.stat() for file in paths.values())
+    return [(stat.st_ino, stat.st_size, stat.st_mtime_ns) for stat in stats]
+
+
 class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
     """
     Store sources and their catalog records in local Parquet files.
@@ -108,6 +172,19 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             index = keys[0] if model is Source else None
             await setup_table(self.paths[name], model, index=index)
 
+    async def export_sqlite(self, path: Path) -> None:
+        """Copy the source catalog from between complete multi-file changes."""
+        directory = self.path.parent
+        async with source_catalog_lock(directory, fcntl.LOCK_SH):
+            for name in os.listdir(directory):
+                if name.startswith(PENDING_SSO_REMOVAL):
+                    key = name.removeprefix(PENDING_SSO_REMOVAL)
+                    raise CatalogConflict(
+                        f"The Parquet source catalog has an incomplete removal for "
+                        f"solar system object {key}. Retry the removal before exporting."
+                    )
+            await write_catalog_export(self.paths, path)
+
     async def read_source_rows(
         self, statement: str, parameters: Sequence[object]
     ) -> list[dict[str, Any]]:
@@ -129,7 +206,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             If a source ID is repeated.
         """
         rows = [source_row(source) for source in sources]
-        await save_rows(self.path, rows)
+        await save_rows(self.path, rows, atomic=True)
         return [UUID(row["source_id"]) for row in rows]
 
     async def get(self, source_id: UUID) -> Source:
@@ -157,7 +234,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             raise SourceNotFoundException(f"Source {source.source_id} not found")
         stored = frame.to_dict("records")[0]
         row.update({name: stored[name] for name in REVIEW_FIELDS})
-        await save_rows(self.path, [row], replace=True)
+        await save_rows(self.path, [row], replace=True, atomic=True)
 
     async def delete(self, source_id: UUID) -> None:
         """
@@ -180,7 +257,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             if await has_observations(path):
                 raise CatalogConflict(f"{observations} still reference {source_id}")
 
-        await to_thread(frame.drop(key).to_parquet, self.path)
+        await to_thread(replace_parquet, frame.drop(key), self.path, index=True)
 
     async def get_in_bounds(
         self, ra_min: float, ra_max: float, dec_min: float, dec_max: float
@@ -230,7 +307,11 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         obj = SolarSystemObject.model_validate(obj.model_dump(warnings=False))
         row = obj.model_dump(mode="json")
         await save_rows(
-            self.sso_path, [row], keys=("sso_id",), unique=("name", "mpc_id")
+            self.sso_path,
+            [row],
+            keys=("sso_id",),
+            unique=("name", "mpc_id"),
+            atomic=True,
         )
         return obj
 
@@ -250,6 +331,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             keys=("sso_id",),
             replace=True,
             unique=("name", "mpc_id"),
+            atomic=True,
         )
         return obj
 
@@ -261,18 +343,32 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         observations and metadata. Ignore a missing object if missing_ok.
         """
         key = str(sso_id)
-        if not await delete_rows(self.sso_path, sso_id=key):
-            if missing_ok:
-                return
-            raise CatalogNotFound(f"No solar system object with ID {sso_id}")
+        directory = self.path.parent
+        pending = directory / f"{PENDING_SSO_REMOVAL}{key}"
+        async with source_catalog_lock(directory, fcntl.LOCK_EX):
+            if not pending.exists():
+                objects = await read_frame(
+                    self.sso_path,
+                    columns=["sso_id"],
+                    filters=pc.field("sso_id") == key,
+                )
+                if objects.empty:
+                    if missing_ok:
+                        return
+                    raise CatalogNotFound(f"No solar system object with ID {sso_id}")
+                pending.touch()
 
-        await delete_rows(self.ephemeris_path, sso_id=key)
+            # Complete each write before cancellation can release the lock.
+            delete_rows_sync(self.sso_path, atomic=True, sso_id=key)
+            delete_rows_sync(self.ephemeris_path, atomic=True, sso_id=key)
 
-        linked = await read_frame(self.path, filters=pc.field("source_id") == key)
-        if not linked.empty:
-            sources = await read_frame(self.path)
-            sources.loc[key, ["ra", "dec"]] = None
-            await to_thread(sources.to_parquet, self.path)
+            linked = await read_frame(self.path, filters=pc.field("source_id") == key)
+            if not linked.empty:
+                sources = await read_frame(self.path)
+                sources.loc[key, ["ra", "dec"]] = None
+                replace_parquet(sources, self.path, index=True)
+
+            pending.unlink()
 
     async def save_ephemeris(
         self,
@@ -306,12 +402,15 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
             [row],
             keys=("ephem_id",),
             replace=existing_id is not None,
+            atomic=True,
         )
         return record
 
     async def delete_ephemeris(self, ephem_id: UUID, missing_ok: bool = False) -> None:
         """Delete one ephemeris point, ignoring a missing ID if missing_ok."""
-        removed = await delete_rows(self.ephemeris_path, ephem_id=str(ephem_id))
+        removed = await delete_rows(
+            self.ephemeris_path, atomic=True, ephem_id=str(ephem_id)
+        )
         if not removed and not missing_ok:
             raise CatalogNotFound(f"No ephemeris with ID {ephem_id}")
 
@@ -319,7 +418,7 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
         """Store and return an Astroquery service with its JSON configuration."""
         service = AstroqueryService.model_validate(service.model_dump(warnings=False))
         row = service_row(service)
-        await save_rows(self.service_path, [row], keys=("service_id",))
+        await save_rows(self.service_path, [row], keys=("service_id",), atomic=True)
         return service_record(row)
 
     async def update_service(
@@ -332,11 +431,15 @@ class PandasSourceStorage(SourceQueries, ProvidesSourceStorage):
 
         service = patched_record(services[0], changes, "service_id")
         row = service_row(service)
-        await save_rows(self.service_path, [row], keys=("service_id",), replace=True)
+        await save_rows(
+            self.service_path, [row], keys=("service_id",), replace=True, atomic=True
+        )
         return service_record(row)
 
     async def delete_service(self, service_id: UUID, missing_ok: bool = False) -> None:
         """Delete an Astroquery service, ignoring a missing ID if missing_ok."""
-        removed = await delete_rows(self.service_path, service_id=str(service_id))
+        removed = await delete_rows(
+            self.service_path, atomic=True, service_id=str(service_id)
+        )
         if not removed and not missing_ok:
             raise CatalogNotFound(f"No service with ID {service_id}")

@@ -5,9 +5,12 @@ The sources frame uses the string source_id as its pandas index. Related
 source tables and all map tables keep their keys in ordinary columns.
 """
 
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
+from stat import S_IMODE
+from tempfile import mkstemp
 from typing import Any
 
 import duckdb
@@ -140,6 +143,7 @@ def save_rows(
     keys: tuple[str, ...] = (),
     replace: bool = False,
     unique: tuple[str, ...] = (),
+    atomic: bool = False,
 ) -> None:
     """
     Append complete records to a catalog file or replace them by key.
@@ -156,6 +160,8 @@ def save_rows(
         Replace an existing row for each input key. The default appends rows.
     unique : tuple of str, optional
         Columns whose non-null values must each be unique.
+    atomic : bool, optional
+        Publish the replacement only after it has been fully written.
 
     Raises
     ------
@@ -188,11 +194,26 @@ def save_rows(
         if not frame[column].dropna().is_unique:
             raise CatalogConflict(f"Duplicate {column} in {path.name}")
 
-    frame.to_parquet(path, index=not keys)
+    if atomic:
+        replace_parquet(frame, path, index=not keys)
+    else:
+        frame.to_parquet(path, index=not keys)
 
 
-@asyncify
-def delete_rows(path: Path, **fields: str | int) -> bool:
+def replace_parquet(frame: pd.DataFrame, path: Path, *, index: bool) -> None:
+    """Replace a Parquet file only after its replacement has been written."""
+    descriptor, filename = mkstemp(dir=path.parent)
+    temporary = Path(filename)
+    try:
+        with os.fdopen(descriptor, "wb") as destination:
+            frame.to_parquet(destination, index=index)
+            os.fchmod(destination.fileno(), S_IMODE(path.stat().st_mode))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def delete_rows_sync(path: Path, *, atomic: bool = False, **fields: str | int) -> bool:
     """
     Delete rows in a flat catalog file that match every supplied field.
 
@@ -200,6 +221,8 @@ def delete_rows(path: Path, **fields: str | int) -> bool:
     ----------
     path : Path
         Catalog file with its keys stored as columns.
+    atomic : bool, optional
+        Publish the replacement only after it has been fully written.
     **fields : str or int
         Column names and the values to match.
 
@@ -226,8 +249,15 @@ def delete_rows(path: Path, **fields: str | int) -> bool:
     if not matches.any():
         return False
 
-    frame.loc[~matches].to_parquet(path, index=False)
+    remaining = frame.loc[~matches]
+    if atomic:
+        replace_parquet(remaining, path, index=False)
+    else:
+        remaining.to_parquet(path, index=False)
     return True
+
+
+delete_rows = asyncify(delete_rows_sync)
 
 
 @asyncify

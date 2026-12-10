@@ -1,7 +1,10 @@
 """Canonical sources and observing instruments."""
 
 import json
+from asyncio import sleep
 from collections.abc import Sequence
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -27,6 +30,12 @@ from lightcurvedb.storage.source_queries import (
     updated_ephemeris,
     utc_timestamp,
 )
+from lightcurvedb.storage.sqlite.catalog_export import (
+    CATALOG_BATCH_SIZE,
+    CATALOG_COLUMNS,
+    insert_catalog_rows,
+    sqlite_catalog_file,
+)
 from lightcurvedb.storage.sqlite.catalog_schema import SOURCE_CATALOG
 from lightcurvedb.storage.sqlite.table import SQLiteTable
 
@@ -39,6 +48,17 @@ class SQLiteSourceStorage(SourceQueries, SQLiteTable):
     not_found = SourceNotFoundException
     json_columns = ("extra", "properties", "review_metadata")
     schema = SOURCE_CATALOG
+
+    async def export_sqlite(self, path: Path) -> None:
+        """Copy the source catalog from a single SQLite read transaction."""
+        async with self.connection.transaction(write=False) as source:
+            with sqlite_catalog_file(path) as destination:
+                for table, columns in CATALOG_COLUMNS.items():
+                    statement = f"SELECT {', '.join(columns)} FROM {table}"
+                    with closing(source.execute(statement)) as cursor:
+                        while rows := cursor.fetchmany(CATALOG_BATCH_SIZE):
+                            insert_catalog_rows(destination, table, rows)
+                            await sleep(0)
 
     def parameters(self, model: BaseModel) -> dict[str, Any]:
         """Bind source columns and encode only the supplied nested metadata fields."""

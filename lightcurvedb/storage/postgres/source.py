@@ -3,10 +3,12 @@ PostgreSQL implementation of SourceStorage protocol.
 """
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, LiteralString, cast
 from uuid import UUID
 
-from psycopg.rows import class_row, dict_row
+from psycopg import sql
+from psycopg.rows import class_row, dict_row, tuple_row
 from psycopg.types.json import Jsonb
 
 from lightcurvedb.models.exceptions import CatalogNotFound, SourceNotFoundException
@@ -26,6 +28,13 @@ from lightcurvedb.storage.source_queries import (
     ephemeris_record,
     patched_record,
     updated_ephemeris,
+)
+from lightcurvedb.storage.sqlite.catalog_export import (
+    CATALOG_BATCH_SIZE,
+    CATALOG_COLUMNS,
+    CATALOG_JSON_COLUMNS,
+    insert_catalog_rows,
+    sqlite_catalog_file,
 )
 
 INSERT_SOURCE = """
@@ -76,6 +85,30 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
     """
 
     marker = "%s"
+
+    async def export_sqlite(self, path: Path) -> None:
+        """Copy the source catalog from one PostgreSQL snapshot in batches."""
+        async with self.connect() as conn, conn.transaction():
+            await conn.execute(
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+            )
+            with sqlite_catalog_file(path) as destination:
+                for table, columns in CATALOG_COLUMNS.items():
+                    projection = sql.SQL(", ").join(
+                        sql.SQL("{}::text").format(sql.Identifier(column))
+                        if column in CATALOG_JSON_COLUMNS
+                        else sql.Identifier(column)
+                        for column in columns
+                    )
+                    statement = sql.SQL("SELECT {} FROM {}").format(
+                        projection, sql.Identifier(table)
+                    )
+                    async with conn.cursor(
+                        name="socat_export", row_factory=tuple_row
+                    ) as cursor:
+                        await cursor.execute(statement)
+                        while rows := await cursor.fetchmany(CATALOG_BATCH_SIZE):
+                            insert_catalog_rows(destination, table, rows)
 
     async def read_source_rows(
         self, statement: str, parameters: Sequence[object]
