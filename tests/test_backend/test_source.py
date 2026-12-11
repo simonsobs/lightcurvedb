@@ -5,6 +5,7 @@ Tests the source reading.
 import uuid
 
 import pytest
+from psycopg.errors import UniqueViolation
 
 from lightcurvedb.client.source import (
     source_read_all,
@@ -12,6 +13,7 @@ from lightcurvedb.client.source import (
 )
 from lightcurvedb.models.exceptions import SourceNotFoundException
 from lightcurvedb.models.source import Source, SourceProperties
+from lightcurvedb.storage.postgres.source import PostgresSourceStorage
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -114,3 +116,26 @@ async def test_add_read_remove_source(backend):
 
     with pytest.raises(SourceNotFoundException):
         await backend.sources.delete(id)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_source_batch_preserves_existing_source(backend, setup_test_data):
+    if not isinstance(backend.sources, PostgresSourceStorage):
+        pytest.skip("PostgreSQL source batch conflict handling")
+
+    existing = await backend.sources.get(setup_test_data[0])
+    duplicate = existing.model_copy(update={"name": "Replacement"})
+    new = Source(ra=3, dec=4)
+
+    with pytest.raises(UniqueViolation):
+        await backend.sources.create(duplicate)
+
+    batch = [duplicate, new]
+    source_ids = await backend.sources.create_batch(batch)
+    try:
+        assert source_ids == [existing.source_id, new.source_id]
+        assert await backend.sources.create_batch(batch) == source_ids
+        assert await backend.sources.get(existing.source_id) == existing
+        assert await backend.sources.get(new.source_id) == new
+    finally:
+        await backend.sources.delete(new.source_id)

@@ -135,7 +135,7 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
             return UUID(str(row["source_id"]))
 
     async def create_batch(self, sources: list[Source]) -> list[UUID]:
-        """Insert sources and return their native IDs in input order."""
+        """Insert missing sources and return all IDs in input order."""
         with self.tracer.start_as_current_span("create_batch_sources") as span:
             span.set_attribute("source.num_sources", len(sources))
 
@@ -145,7 +145,9 @@ class PostgresSourceStorage(SourceQueries, ProvidesSourceStorage, PostgresPoolUs
             rows = [source_parameters(source) for source in sources]
 
             async with self.cursor() as cur, cur.connection.transaction():
-                await cur.executemany(INSERT_SOURCE, rows)
+                await cur.executemany(
+                    INSERT_SOURCE + " ON CONFLICT (source_id) DO NOTHING", rows
+                )
 
             return [UUID(str(row["source_id"])) for row in rows]
 
