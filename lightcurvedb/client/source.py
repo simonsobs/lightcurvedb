@@ -9,15 +9,24 @@ from lightcurvedb.models.source import Source, SourceProperties, signed_ra
 from lightcurvedb.storage.prototype.backend import Backend
 
 
-async def source_read_all(backend: Backend) -> list[Source]:
+async def source_read_all(
+    backend: Backend, *, observed_only: bool = False
+) -> list[Source]:
     """
     Read all sources, with computed properties (e.g. median flux per module
     and frequency) merged into the stored catalog properties.
+
+    With observed_only, include sources with at least one catalog-assigned
+    flux measurement at any observation time.
     """
     sources, median_flux_by_source = await asyncio.gather(
         backend.sources.get_all(),
         backend.analysis.get_median_flux_for_all_sources(),
     )
+
+    if observed_only:
+        observed_ids = set(await backend.fluxes.observed_source_ids())
+        sources = [source for source in sources if source.source_id in observed_ids]
 
     for source in sources:
         per_module_frequency = median_flux_by_source.get(source.source_id)

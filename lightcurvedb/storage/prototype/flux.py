@@ -29,6 +29,10 @@ class ProvidesFluxMeasurementStorage(Protocol):
         """
         ...
 
+    async def observed_source_ids(self) -> list[UUID]:
+        """Return source IDs with at least one catalog-assigned flux measurement."""
+        ...
+
     async def create_batch(
         self,
         measurements: list[FluxMeasurement],

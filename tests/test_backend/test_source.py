@@ -3,6 +3,7 @@ Tests the source reading.
 """
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from psycopg.errors import UniqueViolation
@@ -12,6 +13,8 @@ from lightcurvedb.client.source import (
     source_read_in_radius,
 )
 from lightcurvedb.models.exceptions import SourceNotFoundException
+from lightcurvedb.models.flags import PhotometryAssignment
+from lightcurvedb.models.flux import FluxMeasurement
 from lightcurvedb.models.source import Source, SourceProperties
 from lightcurvedb.storage.postgres.source import PostgresSourceStorage
 
@@ -56,6 +59,55 @@ async def test_source_read_all_includes_median_flux(backend, setup_test_data):
         assert module == "i1"
         assert int(frequency) in (30, 40, 90, 150, 220, 280)
         assert isinstance(value, float)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_source_read_all_can_require_catalog_flux(backend):
+    historical = Source(ra=12.0, dec=34.0)
+    unobserved = Source(
+        ra=13.0, dec=34.0, properties=SourceProperties(median_flux={"i1_90": 2.0})
+    )
+    candidate = Source(ra=14.0, dec=34.0)
+    await backend.sources.create_batch([historical, unobserved, candidate])
+    measurement = FluxMeasurement(
+        measurement_id=uuid.uuid4(),
+        source_id=historical.source_id,
+        time=datetime(2019, 7, 1, tzinfo=UTC),
+        module="i1",
+        frequency=90,
+        ra=12.0,
+        dec=34.0,
+        ra_uncertainty=None,
+        dec_uncertainty=None,
+        flux=1.0,
+        flux_err=0.1,
+        flags=1,
+    )
+    detection = measurement.model_copy(
+        update={
+            "measurement_id": uuid.uuid4(),
+            "source_id": candidate.source_id,
+            "ra": candidate.ra,
+            "assignment": PhotometryAssignment.UNASSIGNED,
+        }
+    )
+    await backend.fluxes.create_batch([measurement, detection])
+    try:
+        observed = await source_read_all(backend, observed_only=True)
+        observed_ids = {source.source_id for source in observed}
+        assert historical.source_id in observed_ids
+        assert unobserved.source_id not in observed_ids
+        assert candidate.source_id not in observed_ids
+
+        all_sources = await source_read_all(backend)
+        assert {unobserved.source_id, candidate.source_id} <= {
+            source.source_id for source in all_sources
+        }
+    finally:
+        await backend.fluxes.delete(measurement.measurement_id)
+        await backend.unassigned_fluxes.delete(detection.measurement_id)
+        for source in (historical, unobserved, candidate):
+            await backend.sources.delete(source.source_id)
 
 
 @pytest.mark.asyncio(loop_scope="session")

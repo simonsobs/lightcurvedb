@@ -532,6 +532,22 @@ class PostgresFluxMeasurementStorage(
                 rows = await cur.fetchall()
                 return rows
 
+    async def observed_source_ids(self) -> list[UUID]:
+        """Return source IDs with at least one catalog-assigned flux measurement."""
+        query = f"""
+            SELECT source_id
+            FROM sources
+            WHERE EXISTS (
+                SELECT 1 FROM flux_measurements
+                WHERE flux_measurements.source_id = sources.source_id
+                  AND {CATALOG_OBSERVATIONS}
+            )
+        """
+        with self.tracer.start_as_current_span("observed_source_ids"):
+            async with self.cursor() as cur:
+                await cur.execute(query)
+                return [source_id for (source_id,) in await cur.fetchall()]
+
     async def delete(self, measurement_id: UUID) -> None:
         """Remove catalog photometry, retaining the original candidate detection."""
         with self.tracer.start_as_current_span("delete_flux_measurement") as span:
