@@ -75,6 +75,11 @@ def test_archival_flux_windows_and_backfill(tmp_path, engine):
             assert summary.window_end.isoformat() == "2019-11-08T12:00:00+00:00"
             assert summary.sample_count == 3
             assert len(await source_read_all(backend)) == 2
+            (observed,) = await source_read_all(
+                backend, FluxFilter(), observed_only=True
+            )
+            assert observed.source_id == source.source_id
+            assert observed.properties.median_flux == {"f150": 0}
             assert not await source_read_all(backend, FluxFilter(flux_frequency=90))
 
             custom = FluxFilter(

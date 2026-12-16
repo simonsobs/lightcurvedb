@@ -56,7 +56,7 @@ async def _source_read_with_flux_filter(
         else await backend.sources.get_by_ids(list(summaries))
     )
 
-    if observed_only and filters.series is None:
+    if observed_only and filters.flux_frequency is None:
         observed_ids = set(await backend.fluxes.observed_source_ids())
         sources = [source for source in sources if source.source_id in observed_ids]
 
