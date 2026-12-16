@@ -22,4 +22,7 @@ jobs:
         run: uv pip install --system ".[dev,map-tools,source-tools]"
 
       - name: Run tests
+        env:
+          # The hosted runner is discarded after the job, so no Ryuk sidecar is needed.
+          TESTCONTAINERS_RYUK_DISABLED: "true"
         run: pytest --cov
