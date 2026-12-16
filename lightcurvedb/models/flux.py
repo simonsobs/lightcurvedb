@@ -34,7 +34,7 @@ class MeasurementMetadata(BaseModel, extra="allow"):
 
 
 class FluxMeasurementFields(BaseModel):
-    """Measurement columns in their original export order."""
+    """Measurement columns in their original export order, with flux and uncertainty in mJy."""
 
     measurement_id: UUID
     frequency: int

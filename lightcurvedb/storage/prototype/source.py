@@ -17,6 +17,8 @@ class ProvidesSourceStorage(Protocol):
         Set up the source storage system (e.g. create the tables).
         """
 
+    async def get_by_ids(self, ids: list[UUID]) -> list[Source]: ...
+
     async def export_sqlite(self, path: Path) -> None:
         """Write the source catalog to a new or empty SQLite file."""
         ...

@@ -9,6 +9,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from uuid_extensions import uuid7
 
+from lightcurvedb.models.flux_filter import FluxSummary
+
 
 class CrossMatch(BaseModel):
     """
@@ -42,6 +44,7 @@ class SourceProperties(BaseModel):
     # Keyed as f"{module}_{frequency}", e.g. "i1_90".
     model_config = ConfigDict(extra="allow")
     median_flux: dict[str, float] = Field(default_factory=dict)
+    flux_summaries: dict[str, FluxSummary] = Field(default_factory=dict)
 
 
 ReviewStatus = Literal["unmatched", "merged", "external_match", "novel", "noise"]

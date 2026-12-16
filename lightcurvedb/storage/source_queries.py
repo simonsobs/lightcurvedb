@@ -173,6 +173,18 @@ class SourceQueries(ABC):
 
         return declination, [dec_min, dec_max]
 
+    async def get_by_ids(self, ids: list[UUID]) -> list[Source]:
+        sources = []
+        for start in range(0, len(ids), 500):
+            keys = ids[start : start + 500]
+            markers = ", ".join([self.marker] * len(keys))
+            rows = await self.read_source_rows(
+                f"SELECT * FROM sources WHERE source_id IN ({markers})",
+                [str(key) for key in keys],
+            )
+            sources.extend(source_record(row) for row in rows)
+        return sorted(sources, key=lambda source: source.source_id)
+
     async def fixed_sources(
         self,
         *,

@@ -5,20 +5,27 @@ Extensions to core for sources.
 import asyncio
 from math import cos, radians
 
+from lightcurvedb.models.flux_filter import FluxFilter
 from lightcurvedb.models.source import Source, SourceProperties, signed_ra
 from lightcurvedb.storage.prototype.backend import Backend
 
 
 async def source_read_all(
-    backend: Backend, *, observed_only: bool = False
+    backend: Backend, filters: FluxFilter | None = None, *, observed_only: bool = False
 ) -> list[Source]:
     """
     Read all sources, with computed properties (e.g. median flux per module
     and frequency) merged into the stored catalog properties.
 
     With observed_only, include sources with at least one catalog-assigned
-    flux measurement at any observation time.
+    flux measurement at any observation time. Pass a FluxFilter to use
+    windowed summaries.
     """
+    if filters is not None:
+        return await _source_read_with_flux_filter(
+            backend, filters, observed_only=observed_only
+        )
+
     sources, median_flux_by_source = await asyncio.gather(
         backend.sources.get_all(),
         backend.analysis.get_median_flux_for_all_sources(),
@@ -35,6 +42,36 @@ async def source_read_all(
             properties.median_flux = properties.median_flux | per_module_frequency
             source.properties = properties
 
+    return sources
+
+
+async def _source_read_with_flux_filter(
+    backend: Backend, filters: FluxFilter, *, observed_only: bool
+) -> list[Source]:
+    """Read sources with the requested flux statistic and bounds."""
+    summaries = await backend.analysis.get_flux_summaries(filters)
+    sources = (
+        await backend.sources.get_all()
+        if filters.series is None
+        else await backend.sources.get_by_ids(list(summaries))
+    )
+
+    if observed_only and filters.series is None:
+        observed_ids = set(await backend.fluxes.observed_source_ids())
+        sources = [source for source in sources if source.source_id in observed_ids]
+
+    for source in sources:
+        series = summaries.get(source.source_id, {})
+        if series or source.properties is not None:
+            properties = source.properties or SourceProperties()
+            source.properties = properties.model_copy(
+                update={
+                    "flux_summaries": series,
+                    "median_flux": {
+                        band: value.median_mjy for band, value in series.items()
+                    },
+                }
+            )
     return sources
 
 

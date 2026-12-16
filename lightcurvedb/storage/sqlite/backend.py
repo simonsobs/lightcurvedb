@@ -5,9 +5,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 
 from lightcurvedb.config import Settings
-from lightcurvedb.storage.parquet.analysis import PandasAnalysis
 from lightcurvedb.storage.parquet.lightcurves import PandasLightcurves
 from lightcurvedb.storage.prototype.backend import Backend
+from lightcurvedb.storage.sqlite.analysis import SQLiteAnalysis
 from lightcurvedb.storage.sqlite.candidates import SQLiteUnassignedSourceStorage
 from lightcurvedb.storage.sqlite.connection import SQLiteConnection
 from lightcurvedb.storage.sqlite.maps import SQLiteMapStorage
@@ -40,7 +40,7 @@ async def sqlite_backend(
             fluxes=fluxes,
             cutouts=SQLiteCutoutStorage(connection),
             lightcurves=PandasLightcurves(fluxes),
-            analysis=PandasAnalysis(fluxes),
+            analysis=SQLiteAnalysis(fluxes),
             unassigned_sources=SQLiteUnassignedSourceStorage(sources, candidate_fluxes),
             unassigned_fluxes=candidate_fluxes,
         )
