@@ -7,13 +7,14 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timedelta
 from math import isfinite
-from statistics import median
+from statistics import mean, median
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pandas as pd
 
 from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
+from lightcurvedb.models.instrument import band_name
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.parquet.flux import measurements_frame
 from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
@@ -32,13 +33,15 @@ class PandasAnalysis(ProvidesAnalysis):
     ) -> dict[UUID, dict[str, FluxSummary]]:
         result = {}
         for key in await self.flux_storage.observed_source_ids():
-            series = defaultdict(list)
+            bands = defaultdict(list)
             for row in await self.flux_storage.get_all_for_source(key):
-                band = (row.module, row.frequency)
                 if (
                     row.flagged
                     or not isfinite(row.flux)
-                    or (filters.series and band != filters.series)
+                    or (
+                        filters.flux_frequency is not None
+                        and row.frequency != filters.flux_frequency
+                    )
                 ):
                     continue
                 if (
@@ -46,18 +49,23 @@ class PandasAnalysis(ProvidesAnalysis):
                     and not filters.flux_start <= row.time < filters.flux_end
                 ):
                     continue
-                series[band].append(row)
-            for (module, frequency), rows in series.items():
+                bands[row.frequency].append(row)
+            for frequency, rows in bands.items():
                 latest = max(row.time for row in rows)
                 start = filters.flux_start or latest - timedelta(days=30)
-                values = [row.flux for row in rows if row.time >= start]
-                value = median(values)
+                arrays = defaultdict(list)
+                for row in rows:
+                    if row.time >= start:
+                        arrays[row.module].append(row.flux)
+                value = mean(median(values) for values in arrays.values())
                 if filters.min_flux_mjy is not None and value < filters.min_flux_mjy:
                     continue
                 if filters.max_flux_mjy is not None and value > filters.max_flux_mjy:
                     continue
-                result.setdefault(key, {})[f"{module}_{frequency}"] = FluxSummary(
-                    median_mjy=value, window_end=latest, sample_count=len(values)
+                result.setdefault(key, {})[band_name(frequency)] = FluxSummary(
+                    median_mjy=value,
+                    window_end=latest,
+                    sample_count=sum(map(len, arrays.values())),
                 )
         return result
 

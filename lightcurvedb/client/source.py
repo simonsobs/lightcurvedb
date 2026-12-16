@@ -52,7 +52,7 @@ async def _source_read_with_flux_filter(
     summaries = await backend.analysis.get_flux_summaries(filters)
     sources = (
         await backend.sources.get_all()
-        if filters.series is None
+        if filters.flux_frequency is None
         else await backend.sources.get_by_ids(list(summaries))
     )
 

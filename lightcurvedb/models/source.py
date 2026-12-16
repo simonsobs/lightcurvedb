@@ -41,7 +41,7 @@ class SourceProperties(BaseModel):
     column.
     """
 
-    # Keyed as f"{module}_{frequency}", e.g. "i1_90".
+    # Keyed by frequency band, e.g. "f090".
     model_config = ConfigDict(extra="allow")
     median_flux: dict[str, float] = Field(default_factory=dict)
     flux_summaries: dict[str, FluxSummary] = Field(default_factory=dict)

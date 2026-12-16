@@ -6,7 +6,9 @@ from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat, model_validat
 
 
 class FluxFilter(BaseModel):
-    flux_series: str | None = Field(default=None, pattern=r"^.+_[1-9][0-9]{0,9}$")
+    flux_frequency: int | None = Field(
+        default=None, gt=0, le=2_147_483_647, description="Frequency band in GHz."
+    )
     min_flux_mjy: FiniteFloat | None = None
     max_flux_mjy: FiniteFloat | None = None
     flux_start: AwareDatetime | None = None
@@ -14,10 +16,7 @@ class FluxFilter(BaseModel):
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "FluxFilter":
-        series = self.series
-        if series is not None and series[1] > 2_147_483_647:
-            raise ValueError("The frequency exceeds the supported integer range")
-        if series is None and any(
+        if self.flux_frequency is None and any(
             value is not None
             for value in (
                 self.min_flux_mjy,
@@ -26,7 +25,7 @@ class FluxFilter(BaseModel):
                 self.flux_end,
             )
         ):
-            raise ValueError("Specify an array and frequency for flux filtering")
+            raise ValueError("Specify a frequency band for flux filtering")
         if (self.flux_start is None) != (self.flux_end is None):
             raise ValueError("Specify both flux dates for a custom window")
         if self.flux_start is not None and self.flux_start >= self.flux_end:
@@ -35,13 +34,6 @@ class FluxFilter(BaseModel):
             if self.min_flux_mjy > self.max_flux_mjy:
                 raise ValueError("The minimum flux cannot exceed the maximum")
         return self
-
-    @property
-    def series(self) -> tuple[str, int] | None:
-        if self.flux_series is None:
-            return None
-        module, frequency = self.flux_series.rsplit("_", 1)
-        return module, int(frequency)
 
 
 class FluxSummary(BaseModel):
