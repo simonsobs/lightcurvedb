@@ -24,7 +24,7 @@ from lightcurvedb.models.flags import (
 )
 from lightcurvedb.models.flux_filter import FluxSummary
 
-FLUX_SUMMARIES = b"lightcurvedb.flux_summaries"
+FLUX_SUMMARIES = b"lightcurvedb.flux_summaries.v2"
 flux_summary_adapter = TypeAdapter(dict[int, FluxSummary])
 
 
@@ -43,20 +43,27 @@ def with_flux_summaries(table: pa.Table, rows: list[dict]) -> pa.Table:
                 if time.tzinfo is None
                 else time.astimezone(UTC)
             )
-            bands[row["frequency"]].append((time, row["module"], row["flux"]))
+            bands[row["frequency"]].append(
+                (time, row["measurement_id"], row["module"], row["flux"])
+            )
 
     summaries = {}
     for frequency, observations in bands.items():
-        latest = max(time for time, _, _ in observations)
+        latest, _, _, latest_flux = max(observations)
         start = latest - timedelta(days=30)
-        arrays = defaultdict(list)
-        for time, module, flux in observations:
+        recent = defaultdict(list)
+        all_time = defaultdict(list)
+        for time, _, module, flux in observations:
+            all_time[module].append(flux)
             if time >= start:
-                arrays[module].append(flux)
+                recent[module].append(flux)
         summaries[frequency] = FluxSummary(
-            median_mjy=mean(median(values) for values in arrays.values()),
+            median_mjy=mean(median(values) for values in recent.values()),
+            all_time_median_mjy=mean(median(values) for values in all_time.values()),
+            latest_flux_mjy=latest_flux,
             window_end=latest,
-            sample_count=sum(map(len, arrays.values())),
+            sample_count=sum(map(len, recent.values())),
+            all_time_sample_count=len(observations),
         )
     metadata = dict(table.schema.metadata or {})
     metadata[FLUX_SUMMARIES] = flux_summary_adapter.dump_json(summaries)

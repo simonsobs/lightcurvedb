@@ -11,7 +11,11 @@ from uuid import UUID
 import pandas as pd
 from asyncer import asyncify
 
-from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
+from lightcurvedb.models.flux_filter import (
+    FLUX_STATISTIC_COLUMNS,
+    FluxFilter,
+    FluxSummary,
+)
 from lightcurvedb.models.instrument import band_name
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.parquet.flux import measurements_frame
@@ -35,6 +39,7 @@ class PandasAnalysis(ProvidesAnalysis):
         self, filters: FluxFilter
     ) -> dict[UUID, dict[str, FluxSummary]]:
         result = {}
+        column = FLUX_STATISTIC_COLUMNS[filters.flux_statistic]
         for path in self.flux_storage.base_path.glob("*.parquet"):
             summaries = read_flux_summaries(path)
             for frequency, summary in (summaries or {}).items():
@@ -43,15 +48,10 @@ class PandasAnalysis(ProvidesAnalysis):
                     and frequency != filters.flux_frequency
                 ):
                     continue
-                if (
-                    filters.min_flux_mjy is not None
-                    and summary.median_mjy < filters.min_flux_mjy
-                ):
+                value = getattr(summary, column)
+                if filters.min_flux_mjy is not None and value < filters.min_flux_mjy:
                     continue
-                if (
-                    filters.max_flux_mjy is not None
-                    and summary.median_mjy > filters.max_flux_mjy
-                ):
+                if filters.max_flux_mjy is not None and value > filters.max_flux_mjy:
                     continue
                 result.setdefault(UUID(path.stem), {})[band_name(frequency)] = summary
         return result

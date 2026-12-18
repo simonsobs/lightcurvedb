@@ -4,8 +4,11 @@ from uuid import UUID
 
 from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.storage.flux_filter import (
+    BACKFILL_STATISTICS,
     SEED,
     SQLITE_SCHEMA,
+    STATISTIC_COLUMNS,
+    STATISTIC_INDEXES,
     refresh_query,
     summaries_by_source,
     summary_query,
@@ -17,7 +20,21 @@ class SQLiteAnalysis(PandasAnalysis):
     async def setup(self) -> None:
         connection = self.flux_storage.connection
         refresh = refresh_query(postgres=False)
-        await connection.create_schema(SQLITE_SCHEMA + SEED + ";" + refresh)
+        async with connection.transaction() as db:
+            await db.create_schema(SQLITE_SCHEMA)
+            columns = {
+                row[1]
+                for row in db.execute("PRAGMA table_info(source_band_flux_summary)")
+            }
+            for column, kind in STATISTIC_COLUMNS.items():
+                if column not in columns:
+                    db.execute(
+                        f"ALTER TABLE source_band_flux_summary ADD COLUMN {column} {kind}"
+                    )
+            await db.create_schema(STATISTIC_INDEXES)
+            db.execute(SEED)
+            db.execute(BACKFILL_STATISTICS)
+            db.execute(refresh)
         connection.refresh_flux_summaries = refresh
 
     async def get_flux_summaries(

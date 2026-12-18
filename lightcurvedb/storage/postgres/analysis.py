@@ -13,6 +13,7 @@ from psycopg.rows import class_row
 from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.flux_filter import (
+    BACKFILL_STATISTICS,
     POSTGRES_SCHEMA,
     SEED,
     refresh_query,
@@ -28,7 +29,10 @@ from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 class PostgresAnalysisProvider(ProvidesAnalysis):
     async def setup(self) -> None:
         await self.flux_storage.setup_schema(
-            POSTGRES_SCHEMA, SEED, refresh_query(postgres=True)
+            POSTGRES_SCHEMA,
+            SEED,
+            BACKFILL_STATISTICS,
+            refresh_query(postgres=True),
         )
 
     async def get_flux_summaries(

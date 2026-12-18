@@ -7,7 +7,7 @@ import pytest
 from lightcurvedb.client.source import source_read_all
 from lightcurvedb.models.flags import PhotometryAssignment
 from lightcurvedb.models.flux import FluxMeasurement
-from lightcurvedb.models.flux_filter import FluxFilter
+from lightcurvedb.models.flux_filter import FluxFilter, FluxStatistic
 from lightcurvedb.models.instrument import Instrument
 from lightcurvedb.models.source import Source
 from lightcurvedb.storage.sqlite.measurements import SQLiteFluxStorage
@@ -67,6 +67,29 @@ async def test_stored_archival_flux_summary_updates_on_ingest(backend):
     summary = result.properties.flux_summaries["f151"]
     assert summary.window_end.isoformat() == "2019-11-08T12:00:00+00:00"
     assert summary.sample_count == 3
+    assert summary.all_time_median_mjy == 40
+    assert summary.all_time_sample_count == 4
+    assert summary.latest_flux_mjy == 80
+    for statistic, value in (
+        (FluxStatistic.MEDIAN_30D, 0),
+        (FluxStatistic.MEDIAN_ALL_TIME, 40),
+        (FluxStatistic.LATEST, 80),
+    ):
+        selection = FluxFilter(
+            flux_frequency=151,
+            flux_statistic=statistic,
+            min_flux_mjy=value,
+            max_flux_mjy=value,
+        )
+        assert [row.source_id for row in await source_read_all(backend, selection)] == [
+            source.source_id
+        ]
+        assert not await source_read_all(
+            backend,
+            selection.model_copy(
+                update={"min_flux_mjy": value + 1, "max_flux_mjy": None}
+            ),
+        )
     listed = await source_read_all(backend)
     assert {source.source_id, missing.source_id} <= {row.source_id for row in listed}
     observed_sources = {
@@ -133,3 +156,5 @@ async def test_stored_archival_flux_summary_updates_on_ingest(backend):
     (result,) = await source_read_all(backend, filters)
     assert result.properties.median_flux == {"f151": 55}
     assert result.properties.flux_summaries["f151"].sample_count == 1
+    assert result.properties.flux_summaries["f151"].latest_flux_mjy == 55
+    assert result.properties.flux_summaries["f151"].all_time_median_mjy == 302.25
