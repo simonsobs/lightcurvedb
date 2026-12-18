@@ -7,6 +7,7 @@ from lightcurvedb.storage.flux_filter import (
     BACKFILL_STATISTICS,
     SEED,
     SQLITE_SCHEMA,
+    SQLITE_TRIGGERS,
     STATISTIC_COLUMNS,
     STATISTIC_INDEXES,
     refresh_query,
@@ -31,7 +32,7 @@ class SQLiteAnalysis(PandasAnalysis):
                     db.execute(
                         f"ALTER TABLE source_band_flux_summary ADD COLUMN {column} {kind}"
                     )
-            await db.create_schema(STATISTIC_INDEXES)
+            await db.create_schema(STATISTIC_INDEXES + SQLITE_TRIGGERS)
             db.execute(SEED)
             db.execute(BACKFILL_STATISTICS)
             db.execute(refresh)

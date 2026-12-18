@@ -68,7 +68,9 @@ async def _source_read_with_flux_filter(
                 update={
                     "flux_summaries": series,
                     "median_flux": {
-                        band: value.median_mjy for band, value in series.items()
+                        band: value.median_mjy
+                        for band, value in series.items()
+                        if value.median_mjy is not None
                     },
                 }
             )

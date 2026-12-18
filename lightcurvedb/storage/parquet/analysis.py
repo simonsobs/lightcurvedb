@@ -49,9 +49,19 @@ class PandasAnalysis(ProvidesAnalysis):
                 ):
                     continue
                 value = getattr(summary, column)
-                if filters.min_flux_mjy is not None and value < filters.min_flux_mjy:
+                if filters.flux_frequency is not None and value is None:
                     continue
-                if filters.max_flux_mjy is not None and value > filters.max_flux_mjy:
+                if (
+                    filters.min_flux_mjy is not None
+                    and value is not None
+                    and value < filters.min_flux_mjy
+                ):
+                    continue
+                if (
+                    filters.max_flux_mjy is not None
+                    and value is not None
+                    and value > filters.max_flux_mjy
+                ):
                     continue
                 result.setdefault(UUID(path.stem), {})[band_name(frequency)] = summary
         return result

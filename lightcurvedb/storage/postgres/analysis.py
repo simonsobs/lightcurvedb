@@ -14,8 +14,8 @@ from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.flux_filter import (
     BACKFILL_STATISTICS,
-    POSTGRES_SCHEMA,
     SEED,
+    postgres_schema,
     refresh_query,
     summaries_by_source,
     summary_query,
@@ -27,18 +27,22 @@ from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 
 
 class PostgresAnalysisProvider(ProvidesAnalysis):
+    uses_monthly_flux_aggregate = False
+
     async def setup(self) -> None:
         await self.flux_storage.setup_schema(
-            POSTGRES_SCHEMA,
+            postgres_schema(timescale=self.uses_monthly_flux_aggregate),
             SEED,
             BACKFILL_STATISTICS,
-            refresh_query(postgres=True),
+            refresh_query(postgres=True, timescale=self.uses_monthly_flux_aggregate),
         )
 
     async def get_flux_summaries(
         self, filters: FluxFilter
     ) -> dict[UUID, dict[str, FluxSummary]]:
-        query, params = summary_query(filters, postgres=True)
+        query, params = summary_query(
+            filters, postgres=True, timescale=self.uses_monthly_flux_aggregate
+        )
         async with self.flux_storage.cursor() as cursor:
             await cursor.execute(query, params)
             return summaries_by_source(await cursor.fetchall())

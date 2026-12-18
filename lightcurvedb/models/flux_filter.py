@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 class FluxStatistic(StrEnum):
     MEDIAN_30D = "median_30d"
-    MEDIAN_ALL_TIME = "median_all_time"
+    WEIGHTED_MEAN = "weighted_mean"
     LATEST = "latest"
 
 
@@ -33,16 +33,16 @@ class FluxFilter(BaseModel):
 
 
 class FluxSummary(BaseModel):
-    median_mjy: float
-    all_time_median_mjy: float
+    median_mjy: float | None
+    weighted_mean_mjy: float | None
     latest_flux_mjy: float
     window_end: datetime
-    sample_count: int
-    all_time_sample_count: int
+    sample_count: int | None
+    weighted_sample_count: int
 
 
 FLUX_STATISTIC_COLUMNS = {
     FluxStatistic.MEDIAN_30D: "median_mjy",
-    FluxStatistic.MEDIAN_ALL_TIME: "all_time_median_mjy",
+    FluxStatistic.WEIGHTED_MEAN: "weighted_mean_mjy",
     FluxStatistic.LATEST: "latest_flux_mjy",
 }

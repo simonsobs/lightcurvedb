@@ -2,8 +2,8 @@
 
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
-from datetime import UTC, timedelta
-from math import isfinite
+from datetime import UTC, datetime, timedelta
+from math import fsum, isfinite
 from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from asyncer import asyncify
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from lightcurvedb.models import Cutout, FluxMeasurement
 from lightcurvedb.models.flags import (
@@ -24,7 +24,7 @@ from lightcurvedb.models.flags import (
 )
 from lightcurvedb.models.flux_filter import FluxSummary
 
-FLUX_SUMMARIES = b"lightcurvedb.flux_summaries.v2"
+FLUX_SUMMARIES = b"lightcurvedb.flux_summaries"
 flux_summary_adapter = TypeAdapter(dict[int, FluxSummary])
 
 
@@ -44,26 +44,42 @@ def with_flux_summaries(table: pa.Table, rows: list[dict]) -> pa.Table:
                 else time.astimezone(UTC)
             )
             bands[row["frequency"]].append(
-                (time, row["measurement_id"], row["module"], row["flux"])
+                (
+                    time,
+                    row["measurement_id"],
+                    row["module"],
+                    row["flux"],
+                    row["flux_err"],
+                )
             )
 
     summaries = {}
+    origin = datetime(2000, 1, 3, tzinfo=UTC)
     for frequency, observations in bands.items():
-        latest, _, _, latest_flux = max(observations)
-        start = latest - timedelta(days=30)
+        latest, _, _, latest_flux, _ = max(observations)
+        start = origin + timedelta(days=30 * ((latest - origin).days // 30))
         recent = defaultdict(list)
-        all_time = defaultdict(list)
-        for time, _, module, flux in observations:
-            all_time[module].append(flux)
+        weighted = []
+        for time, _, module, flux, error in observations:
             if time >= start:
                 recent[module].append(flux)
+            if error is not None and isfinite(error) and error > 0:
+                variance = error * error
+                weight = 1 / variance if variance else 0
+                if 1e-300 <= weight <= 1e300:
+                    weighted.append((flux * weight, weight))
         summaries[frequency] = FluxSummary(
             median_mjy=mean(median(values) for values in recent.values()),
-            all_time_median_mjy=mean(median(values) for values in all_time.values()),
+            weighted_mean_mjy=(
+                fsum(product for product, _ in weighted)
+                / fsum(weight for _, weight in weighted)
+                if weighted
+                else None
+            ),
             latest_flux_mjy=latest_flux,
             window_end=latest,
             sample_count=sum(map(len, recent.values())),
-            all_time_sample_count=len(observations),
+            weighted_sample_count=len(weighted),
         )
     metadata = dict(table.schema.metadata or {})
     metadata[FLUX_SUMMARIES] = flux_summary_adapter.dump_json(summaries)
@@ -82,7 +98,13 @@ def replace_observation_file(path: Path, table: pa.Table) -> None:
 
 def read_flux_summaries(path: Path) -> dict[int, FluxSummary] | None:
     payload = (pq.read_metadata(path).metadata or {}).get(FLUX_SUMMARIES)
-    return flux_summary_adapter.validate_json(payload) if payload is not None else None
+    try:
+        return (
+            flux_summary_adapter.validate_json(payload) if payload is not None else None
+        )
+    except ValidationError:
+        # Older footers used the all-time median. Setup rebuilds them from the file.
+        return None
 
 
 @asyncify
