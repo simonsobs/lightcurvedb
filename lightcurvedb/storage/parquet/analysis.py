@@ -4,19 +4,21 @@ Analysis of flux measurements and lightcurves.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime, timedelta
-from math import isfinite
-from statistics import mean, median
+from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pandas as pd
+from asyncer import asyncify
 
 from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.models.instrument import band_name
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.parquet.flux import measurements_frame
+from lightcurvedb.storage.parquet.observations import (
+    initialize_flux_summaries,
+    read_flux_summaries,
+)
 from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 
 if TYPE_CHECKING:
@@ -28,52 +30,34 @@ class PandasAnalysis(ProvidesAnalysis):
     def __init__(self, flux_storage: PandasFluxMeasurementStorage | SQLiteFluxStorage):
         self.flux_storage = flux_storage
 
-    async def get_flux_summaries(
+    @asyncify
+    def get_flux_summaries(
         self, filters: FluxFilter
     ) -> dict[UUID, dict[str, FluxSummary]]:
         result = {}
-        for key in await self.flux_storage.observed_source_ids():
-            bands = defaultdict(list)
-            for row in await self.flux_storage.get_all_for_source(key):
+        for path in self.flux_storage.base_path.glob("*.parquet"):
+            summaries = read_flux_summaries(path)
+            for frequency, summary in (summaries or {}).items():
                 if (
-                    row.flagged
-                    or not isfinite(row.flux)
-                    or (
-                        filters.flux_frequency is not None
-                        and row.frequency != filters.flux_frequency
-                    )
+                    filters.flux_frequency is not None
+                    and frequency != filters.flux_frequency
                 ):
                     continue
                 if (
-                    filters.flux_start is not None
-                    and not filters.flux_start <= row.time < filters.flux_end
+                    filters.min_flux_mjy is not None
+                    and summary.median_mjy < filters.min_flux_mjy
                 ):
                     continue
-                bands[row.frequency].append(row)
-            for frequency, rows in bands.items():
-                latest = max(row.time for row in rows)
-                start = filters.flux_start or latest - timedelta(days=30)
-                arrays = defaultdict(list)
-                for row in rows:
-                    if row.time >= start:
-                        arrays[row.module].append(row.flux)
-                value = mean(median(values) for values in arrays.values())
-                if filters.min_flux_mjy is not None and value < filters.min_flux_mjy:
+                if (
+                    filters.max_flux_mjy is not None
+                    and summary.median_mjy > filters.max_flux_mjy
+                ):
                     continue
-                if filters.max_flux_mjy is not None and value > filters.max_flux_mjy:
-                    continue
-                result.setdefault(key, {})[band_name(frequency)] = FluxSummary(
-                    median_mjy=value,
-                    window_end=latest,
-                    sample_count=sum(map(len, arrays.values())),
-                )
+                result.setdefault(UUID(path.stem), {})[band_name(frequency)] = summary
         return result
 
     async def setup(self) -> None:
-        """
-        Setup any necessary tables or indexes for analysis.
-        """
-        return None
+        await initialize_flux_summaries(self.flux_storage.base_path)
 
     async def get_source_statistics_for_frequency_and_module(
         self,

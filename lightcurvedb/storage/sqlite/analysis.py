@@ -6,25 +6,23 @@ from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.storage.flux_filter import (
     SEED,
     SQLITE_SCHEMA,
+    refresh_query,
     summaries_by_source,
-    summary_queries,
+    summary_query,
 )
 from lightcurvedb.storage.parquet.analysis import PandasAnalysis
 
 
 class SQLiteAnalysis(PandasAnalysis):
     async def setup(self) -> None:
-        await self.flux_storage.connection.create_schema(SQLITE_SCHEMA + SEED)
+        connection = self.flux_storage.connection
+        refresh = refresh_query(postgres=False)
+        await connection.create_schema(SQLITE_SCHEMA + SEED + ";" + refresh)
+        connection.refresh_flux_summaries = refresh
 
     async def get_flux_summaries(
         self, filters: FluxFilter
     ) -> dict[UUID, dict[str, FluxSummary]]:
-        refresh, refresh_params, query, params = summary_queries(
-            filters, postgres=False
-        )
-        async with self.flux_storage.connection.transaction(
-            write=refresh is not None
-        ) as db:
-            if refresh is not None:
-                db.execute(refresh, refresh_params)
+        query, params = summary_query(filters, postgres=False)
+        async with self.flux_storage.connection.transaction(write=False) as db:
             return summaries_by_source(db.execute(query, params))

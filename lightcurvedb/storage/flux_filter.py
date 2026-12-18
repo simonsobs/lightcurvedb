@@ -1,6 +1,5 @@
 """Windowed medians and cache invalidation for the SQL observation stores."""
 
-from datetime import UTC
 from uuid import UUID
 
 from lightcurvedb.models.flags import CATALOG_ASSIGNMENTS
@@ -15,8 +14,8 @@ MEASUREMENT_COLUMNS = (
 ELIGIBLE = f"""assignment IN {tuple(map(int, CATALOG_ASSIGNMENTS))}
     AND (flags & ~flag_overrides) = 0 AND abs(flux) <= 1.7976931348623157e308"""
 INDEXES = """
-CREATE INDEX IF NOT EXISTS idx_flux_summary_band_time
-    ON flux_measurements (frequency, time);
+CREATE INDEX IF NOT EXISTS idx_source_band_flux_summary_median
+    ON source_band_flux_summary (frequency, median_mjy) WHERE median_mjy IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_flux_summary_source_band_time
     ON flux_measurements (source_id, frequency, time);
 """
@@ -58,22 +57,6 @@ BEGIN {invalidate("OLD")} {invalidate("NEW")} END;
 """
 )
 
-POSTGRES_SCHEMA = (
-    cache_schema("TIMESTAMPTZ", "UUID")
-    + f"""
-CREATE OR REPLACE FUNCTION mark_source_band_flux_summary_dirty() RETURNS trigger AS $$
-BEGIN
-    IF TG_OP <> 'INSERT' THEN {invalidate("OLD")} END IF;
-    IF TG_OP <> 'DELETE' THEN {invalidate("NEW")} END IF;
-    RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-CREATE OR REPLACE TRIGGER source_band_flux_summary_change
-AFTER INSERT OR UPDATE OF {MEASUREMENT_COLUMNS} OR DELETE ON flux_measurements
-FOR EACH ROW EXECUTE FUNCTION mark_source_band_flux_summary_dirty();
-"""
-)
-
 SEED = f"""
 INSERT INTO source_band_flux_summary ({KEY})
 SELECT DISTINCT {KEY} FROM flux_measurements
@@ -82,19 +65,52 @@ ON CONFLICT ({KEY}) DO NOTHING
 """
 
 
-def median_ctes(input_query: str, default_start: str | None = None) -> str:
-    window = """
-        SELECT *, MAX(time) OVER (PARTITION BY source_id, frequency) AS latest
-        FROM eligible
+def refresh_query(*, postgres: bool) -> str:
+    start = (
+        "latest - interval '720 hours'"
+        if postgres
+        else "date(latest, '-30 days') || substr(latest, 11)"
+    )
+    recent = f"""
+        f.source_id = b.source_id AND f.frequency = b.frequency
+        AND f.time BETWEEN b.window_start AND b.latest
+        AND f.time >= (SELECT MIN(window_start) FROM bounds)
+        AND f.time <= (SELECT MAX(latest) FROM bounds)
+        AND {ELIGIBLE}
     """
-    scope = f"WHERE time >= {default_start}" if default_start else ""
+    if postgres:
+        # Keep the window lookup parameterized by source and band.
+        observations = f"""
+        JOIN LATERAL (
+            SELECT module, flux FROM flux_measurements f WHERE {recent} OFFSET 0
+        ) f ON TRUE
+        """
+    else:
+        # SQLite preserves CROSS JOIN order so it can seek into each time range.
+        observations = (
+            "CROSS JOIN flux_measurements f INDEXED BY idx_flux_summary_source_band_time "
+            f"WHERE {recent}"
+        )
     return f"""
-eligible AS ({input_query}),
-anchored AS ({window}),
+WITH dirty AS MATERIALIZED (
+    SELECT {KEY} FROM source_band_flux_summary WHERE dirty
+),
+latest_observations AS MATERIALIZED (
+    SELECT d.*, (
+        SELECT time FROM flux_measurements f
+        WHERE f.source_id = d.source_id AND f.frequency = d.frequency AND {ELIGIBLE}
+        ORDER BY time DESC LIMIT 1
+    ) AS latest
+    FROM dirty d
+),
+bounds AS MATERIALIZED (
+    SELECT *, {start} AS window_start FROM latest_observations WHERE latest IS NOT NULL
+),
 ranked AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY {ARRAY_KEY} ORDER BY flux) AS rank,
-              COUNT(*) OVER (PARTITION BY {ARRAY_KEY}) AS n
-    FROM anchored {scope}
+    SELECT b.source_id, b.frequency, f.module, f.flux, b.latest,
+           ROW_NUMBER() OVER (PARTITION BY b.source_id, b.frequency, f.module ORDER BY f.flux) AS rank,
+           COUNT(*) OVER (PARTITION BY b.source_id, b.frequency, f.module) AS n
+    FROM bounds b {observations}
 ),
 array_medians AS (
     SELECT {ARRAY_KEY}, AVG(flux) AS median_mjy, MAX(latest) AS window_end, MAX(n) AS sample_count
@@ -104,63 +120,71 @@ array_medians AS (
 medians AS (
     SELECT {KEY}, AVG(median_mjy) AS median_mjy, MAX(window_end) AS window_end,
            SUM(sample_count) AS sample_count
-    FROM array_medians
-    GROUP BY {KEY}
+    FROM array_medians GROUP BY {KEY}
 )
-"""
-
-
-def refresh_query(frequency_clause: str, *, postgres: bool) -> str:
-    lock = " ORDER BY source_id, frequency FOR UPDATE" if postgres else ""
-    start = (
-        "latest - interval '720 hours'"
-        if postgres
-        else "date(latest, '-30 days') || substr(latest, 11)"
-    )
-    input_query = f"""
-        SELECT f.* FROM flux_measurements f JOIN dirty USING ({KEY})
-        WHERE {ELIGIBLE}
-    """
-    return f"""
-WITH dirty AS MATERIALIZED (
-    SELECT {KEY} FROM source_band_flux_summary WHERE dirty {frequency_clause}{lock}
-), {median_ctes(input_query, start)}
 UPDATE source_band_flux_summary AS cache
 SET median_mjy = medians.median_mjy, window_end = medians.window_end,
     sample_count = medians.sample_count, dirty = FALSE
 FROM dirty LEFT JOIN medians USING ({KEY})
-WHERE cache.source_id = dirty.source_id
-  AND cache.frequency = dirty.frequency
+WHERE cache.source_id = dirty.source_id AND cache.frequency = dirty.frequency
 """
 
 
-def summary_queries(filters: FluxFilter, *, postgres: bool):
+def postgres_refresh_trigger(event: str, transition: str, affected: str) -> str:
+    name = f"refresh_source_band_flux_{event.lower()}"
+    return f"""
+CREATE OR REPLACE FUNCTION {name}() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO source_band_flux_summary ({KEY})
+    SELECT {KEY} FROM ({affected}) affected ORDER BY {KEY}
+    ON CONFLICT ({KEY}) DO UPDATE SET dirty = TRUE;
+    {refresh_query(postgres=True)};
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER {name}
+AFTER {event} ON flux_measurements REFERENCING {transition}
+FOR EACH STATEMENT EXECUTE FUNCTION {name}();
+"""
+
+
+POSTGRES_SCHEMA = (
+    cache_schema("TIMESTAMPTZ", "UUID")
+    + "DROP TRIGGER IF EXISTS source_band_flux_summary_change ON flux_measurements;"
+    + postgres_refresh_trigger(
+        "INSERT",
+        "NEW TABLE AS new_rows",
+        f"SELECT DISTINCT {KEY} FROM new_rows WHERE {ELIGIBLE}",
+    )
+    + postgres_refresh_trigger(
+        "UPDATE",
+        "OLD TABLE AS old_rows NEW TABLE AS new_rows",
+        f"SELECT {KEY} FROM old_rows WHERE {ELIGIBLE} UNION SELECT {KEY} FROM new_rows WHERE {ELIGIBLE}",
+    )
+    + postgres_refresh_trigger(
+        "DELETE",
+        "OLD TABLE AS old_rows",
+        f"SELECT DISTINCT {KEY} FROM old_rows WHERE {ELIGIBLE}",
+    )
+)
+
+
+def summary_query(filters: FluxFilter, *, postgres: bool):
     marker = "%s" if postgres else "?"
-    frequency = filters.flux_frequency
-    frequency_clause = f"AND frequency = {marker}" if frequency is not None else ""
-    frequency_parameters = [frequency] if frequency is not None else []
-    refresh = None
-    parameters = frequency_parameters.copy()
-    if filters.flux_start is None:
-        refresh = refresh_query(frequency_clause, postgres=postgres)
-        prefix = ""
-        table = "source_band_flux_summary"
-        bounds = frequency_clause
-    else:
-        times = [t.astimezone(UTC) for t in (filters.flux_start, filters.flux_end)]
-        parameters.extend(
-            times if postgres else [t.isoformat(timespec="microseconds") for t in times]
-        )
-        input_query = f"SELECT * FROM flux_measurements WHERE {ELIGIBLE} {frequency_clause} AND time >= {marker} AND time < {marker}"
-        prefix = "WITH " + median_ctes(input_query)
-        table = "medians"
-        bounds = ""
-    for value, operator in ((filters.min_flux_mjy, ">="), (filters.max_flux_mjy, "<=")):
+    query = (
+        f"SELECT {KEY}, median_mjy, window_end, sample_count FROM source_band_flux_summary"
+        " WHERE median_mjy IS NOT NULL"
+    )
+    parameters = []
+    for column, operator, value in (
+        ("frequency", "=", filters.flux_frequency),
+        ("median_mjy", ">=", filters.min_flux_mjy),
+        ("median_mjy", "<=", filters.max_flux_mjy),
+    ):
         if value is not None:
-            bounds += f" AND median_mjy {operator} {marker}"
+            query += f" AND {column} {operator} {marker}"
             parameters.append(value)
-    query = f"{prefix} SELECT {KEY}, median_mjy, window_end, sample_count FROM {table} WHERE median_mjy IS NOT NULL {bounds}"
-    return refresh, frequency_parameters, query, parameters
+    return query, parameters
 
 
 def summaries_by_source(rows) -> dict[UUID, dict[str, FluxSummary]]:
