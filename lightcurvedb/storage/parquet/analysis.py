@@ -9,9 +9,20 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 import pandas as pd
+from asyncer import asyncify
 
+from lightcurvedb.models.flux_filter import (
+    FLUX_STATISTIC_COLUMNS,
+    FluxFilter,
+    FluxSummary,
+)
+from lightcurvedb.models.instrument import band_name
 from lightcurvedb.models.statistics import SourceStatistics
 from lightcurvedb.storage.parquet.flux import measurements_frame
+from lightcurvedb.storage.parquet.observations import (
+    initialize_flux_summaries,
+    read_flux_summaries,
+)
 from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 
 if TYPE_CHECKING:
@@ -23,11 +34,40 @@ class PandasAnalysis(ProvidesAnalysis):
     def __init__(self, flux_storage: PandasFluxMeasurementStorage | SQLiteFluxStorage):
         self.flux_storage = flux_storage
 
+    @asyncify
+    def get_flux_summaries(
+        self, filters: FluxFilter
+    ) -> dict[UUID, dict[str, FluxSummary]]:
+        result = {}
+        column = FLUX_STATISTIC_COLUMNS[filters.flux_statistic]
+        for path in self.flux_storage.base_path.glob("*.parquet"):
+            summaries = read_flux_summaries(path)
+            for frequency, summary in (summaries or {}).items():
+                if (
+                    filters.flux_frequency is not None
+                    and frequency != filters.flux_frequency
+                ):
+                    continue
+                value = getattr(summary, column)
+                if filters.flux_frequency is not None and value is None:
+                    continue
+                if (
+                    filters.min_flux_mjy is not None
+                    and value is not None
+                    and value < filters.min_flux_mjy
+                ):
+                    continue
+                if (
+                    filters.max_flux_mjy is not None
+                    and value is not None
+                    and value > filters.max_flux_mjy
+                ):
+                    continue
+                result.setdefault(UUID(path.stem), {})[band_name(frequency)] = summary
+        return result
+
     async def setup(self) -> None:
-        """
-        Setup any necessary tables or indexes for analysis.
-        """
-        return None
+        await initialize_flux_summaries(self.flux_storage.base_path)
 
     async def get_source_statistics_for_frequency_and_module(
         self,

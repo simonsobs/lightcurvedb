@@ -10,7 +10,16 @@ from uuid import UUID
 from opentelemetry import metrics, trace
 from psycopg.rows import class_row
 
+from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.models.statistics import SourceStatistics
+from lightcurvedb.storage.flux_filter import (
+    BACKFILL_STATISTICS,
+    SEED,
+    postgres_schema,
+    refresh_query,
+    summaries_by_source,
+    summary_query,
+)
 from lightcurvedb.storage.postgres.flux import PostgresFluxMeasurementStorage
 from lightcurvedb.storage.postgres.lightcurves import PostgresLightcurveProvider
 from lightcurvedb.storage.postgres.schema import CATALOG_OBSERVATIONS
@@ -18,8 +27,25 @@ from lightcurvedb.storage.prototype.analysis import ProvidesAnalysis
 
 
 class PostgresAnalysisProvider(ProvidesAnalysis):
+    uses_monthly_flux_aggregate = False
+
     async def setup(self) -> None:
-        pass
+        await self.flux_storage.setup_schema(
+            postgres_schema(timescale=self.uses_monthly_flux_aggregate),
+            SEED,
+            BACKFILL_STATISTICS,
+            refresh_query(postgres=True, timescale=self.uses_monthly_flux_aggregate),
+        )
+
+    async def get_flux_summaries(
+        self, filters: FluxFilter
+    ) -> dict[UUID, dict[str, FluxSummary]]:
+        query, params = summary_query(
+            filters, postgres=True, timescale=self.uses_monthly_flux_aggregate
+        )
+        async with self.flux_storage.cursor() as cursor:
+            await cursor.execute(query, params)
+            return summaries_by_source(await cursor.fetchall())
 
     def __init__(
         self,

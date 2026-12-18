@@ -14,6 +14,8 @@ from lightcurvedb.storage.postgres.analysis import PostgresAnalysisProvider
 
 
 class TimescaleAnalysisProvider(PostgresAnalysisProvider):
+    uses_monthly_flux_aggregate = True
+
     async def get_median_flux_for_all_sources(self) -> dict[UUID, dict[str, float]]:
         """
         Get the median flux for every source, grouped by module and frequency

@@ -1,7 +1,12 @@
 """Read and rewrite the flux or cutout file for a source."""
 
+from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime, timedelta
+from math import fsum, isfinite
 from pathlib import Path
+from statistics import mean, median
+from tempfile import TemporaryDirectory
 from uuid import UUID
 
 import pandas as pd
@@ -9,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from asyncer import asyncify
+from pydantic import TypeAdapter, ValidationError
 
 from lightcurvedb.models import Cutout, FluxMeasurement
 from lightcurvedb.models.flags import (
@@ -16,6 +22,100 @@ from lightcurvedb.models.flags import (
     REVIEW_ASSIGNMENTS,
     PhotometryAssignment,
 )
+from lightcurvedb.models.flux_filter import FluxSummary
+
+FLUX_SUMMARIES = b"lightcurvedb.flux_summaries"
+flux_summary_adapter = TypeAdapter(dict[int, FluxSummary])
+
+
+def with_flux_summaries(table: pa.Table, rows: list[dict]) -> pa.Table:
+    """Store the recent band summaries in the same file as the observations."""
+    bands = defaultdict(list)
+    for row in rows:
+        if (
+            row["assignment"] in CATALOG_ASSIGNMENTS
+            and not row["flags"] & ~row["flag_overrides"]
+            and isfinite(row["flux"])
+        ):
+            time = row["time"]
+            time = (
+                time.replace(tzinfo=UTC)
+                if time.tzinfo is None
+                else time.astimezone(UTC)
+            )
+            bands[row["frequency"]].append(
+                (
+                    time,
+                    row["measurement_id"],
+                    row["module"],
+                    row["flux"],
+                    row["flux_err"],
+                )
+            )
+
+    summaries = {}
+    origin = datetime(2000, 1, 3, tzinfo=UTC)
+    for frequency, observations in bands.items():
+        latest, _, _, latest_flux, _ = max(observations)
+        start = origin + timedelta(days=30 * ((latest - origin).days // 30))
+        recent = defaultdict(list)
+        weighted = []
+        for time, _, module, flux, error in observations:
+            if time >= start:
+                recent[module].append(flux)
+            if error is not None and isfinite(error) and error > 0:
+                variance = error * error
+                weight = 1 / variance if variance else 0
+                if 1e-300 <= weight <= 1e300:
+                    weighted.append((flux * weight, weight))
+        summaries[frequency] = FluxSummary(
+            median_mjy=mean(median(values) for values in recent.values()),
+            weighted_mean_mjy=(
+                fsum(product for product, _ in weighted)
+                / fsum(weight for _, weight in weighted)
+                if weighted
+                else None
+            ),
+            latest_flux_mjy=latest_flux,
+            window_end=latest,
+            sample_count=sum(map(len, recent.values())),
+            weighted_sample_count=len(weighted),
+        )
+    metadata = dict(table.schema.metadata or {})
+    metadata[FLUX_SUMMARIES] = flux_summary_adapter.dump_json(summaries)
+    return table.replace_schema_metadata(metadata)
+
+
+def replace_observation_file(path: Path, table: pa.Table) -> None:
+    """Publish observations and their summary footer together."""
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        pq.write_table(table, temporary)
+        if path.exists():
+            temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+
+
+def read_flux_summaries(path: Path) -> dict[int, FluxSummary] | None:
+    payload = (pq.read_metadata(path).metadata or {}).get(FLUX_SUMMARIES)
+    try:
+        return (
+            flux_summary_adapter.validate_json(payload) if payload is not None else None
+        )
+    except ValidationError:
+        # Older footers used the all-time median. Setup rebuilds them from the file.
+        return None
+
+
+@asyncify
+def initialize_flux_summaries(directory: Path) -> None:
+    """Backfill legacy Parquet footers when the backend opens."""
+    for path in directory.glob("*.parquet"):
+        if read_flux_summaries(path) is None:
+            table = pq.read_table(path, partitioning=None)
+            replace_observation_file(
+                path, with_flux_summaries(table, table.to_pylist())
+            )
 
 
 def read_observations(path: Path, filters: pc.Expression | None = None) -> list[dict]:
@@ -42,7 +142,10 @@ def write_observations(path: Path, rows: list[dict]) -> None:
     )
     # Use the original values so a measured NaN stays distinct from a null.
     table = pa.Table.from_pylist(rows, schema=pa.Schema.from_pandas(frame))
-    pq.write_table(table, path)
+    if "flux" in table.column_names:
+        replace_observation_file(path, with_flux_summaries(table, rows))
+    else:
+        pq.write_table(table, path)
 
 
 @asyncify

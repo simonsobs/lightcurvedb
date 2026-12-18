@@ -13,6 +13,7 @@ class SQLiteConnection(sqlite3.Connection):
         super().__init__(database, timeout=0)
         self.lock = asyncio.Lock()
         self.owner: asyncio.Task | None = None
+        self.refresh_flux_summaries: str | None = None
 
     async def execute_when_available(self, statement: str) -> None:
         """Yield while waiting for a file lock, up to sqlite3's default five seconds."""
@@ -61,6 +62,8 @@ class SQLiteConnection(sqlite3.Connection):
                     await self.execute_when_available("PRAGMA schema_version")
 
                 yield self
+                if write and self.refresh_flux_summaries:
+                    self.execute(self.refresh_flux_summaries).close()
                 await self.execute_when_available("COMMIT")
             except BaseException:
                 self.rollback()

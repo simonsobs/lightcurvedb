@@ -6,10 +6,18 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from lightcurvedb.models.flux_filter import FluxFilter, FluxSummary
 from lightcurvedb.models.statistics import SourceStatistics
 
 
 class ProvidesAnalysis(Protocol):
+    async def get_flux_summaries(
+        self,
+        filters: FluxFilter,
+    ) -> dict[UUID, dict[str, FluxSummary]]:
+        """Return eligible flux medians and their measurement windows."""
+        ...
+
     async def setup(self) -> None:
         """
         Setup any necessary tables or indexes for analysis.
